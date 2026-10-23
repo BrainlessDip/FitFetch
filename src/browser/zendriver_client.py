@@ -84,7 +84,7 @@ async def _solve_cloudflare(tab) -> bool:
         verify_cf,
     )
 
-    timeout = 2 if tab.url == "https://fuckingfast.co/" else 20
+    timeout = 2 if tab.url == "https://fuckingfast.co/" else 10
     try:
         is_present = await cf_is_interactive_challenge_present(tab, timeout=timeout)
         if not is_present:
@@ -196,13 +196,17 @@ async def resolve_direct_url(tab, link: str) -> tuple[str | None, str | None]:
     script = (
         "(async()=>{"
         "try{"
-        f"const r=await fetch({post_path!r},{{method:'POST'}});"
-        "return {status:r.status,hxRedirect:(r.headers.get('HX-Redirect')||r.headers.get('hx-redirect'))||null}"
+        f"const r=await fetch({post_path!r},{{"
+        "method:'POST',"
+        "headers:{'Accept':'*/*'}"
+        "});"
+        "return {status:r.status,hxRedirect:r.headers.get('HX-Redirect')||r.headers.get('hx-redirect')||null};"
         "}catch(e){"
-        "return {error:String(e&&e.message||e)}"
+        "return {error:String(e&&e.message||e)};"
         "}"
         "})()"
     )
+
     try:
         result = await tab.evaluate(script, await_promise=True)
     except Exception as exc:
