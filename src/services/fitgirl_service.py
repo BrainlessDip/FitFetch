@@ -4,28 +4,25 @@ from __future__ import annotations
 
 import re as _re
 
-from ..constants import CF_TIMEOUT, DEFAULT_USER_AGENT
+from ..extraction.cloudflare import CloudflareBypass
 
 
-class FitGirlService:
+class FitGirlService(CloudflareBypass):
     """Fetches a FitGirl repack page and extracts download links."""
 
-    @staticmethod
-    def fetch_links(url: str) -> tuple[list[str], str]:
+    @classmethod
+    def fetch_links(cls, url: str) -> tuple[list[str], str]:
         """Fetch *url* and return ``(links, size_info)``.
 
         Raises:
             Exception: On network or parsing errors.
         """
-        import cloudscraper
         from bs4 import BeautifulSoup
 
-        scraper = cloudscraper.create_scraper(
-            browser={"browser": "chrome", "platform": "windows", "mobile": False}
-        )
-        scraper.headers.update({"User-Agent": DEFAULT_USER_AGENT})
+        _, html, status, _ = cls().fetch(url)
+        if not html:
+            raise RuntimeError(f"Fetch failed for {url} (status {status})")
 
-        html = scraper.get(url, timeout=CF_TIMEOUT).text
         soup = BeautifulSoup(html, "html.parser")
 
         links = list(

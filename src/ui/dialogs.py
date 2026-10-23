@@ -398,7 +398,7 @@ class AboutDialog(QMessageBox):
             </ul>
 
             <p>
-              Built with <b>PyQt6</b>, <b>cloudscraper</b> and <b>zendriver</b>.
+              Built with <b>PyQt6</b>, <b>httpx</b> and <b>zendriver</b>.
             </p>
 
             <hr>

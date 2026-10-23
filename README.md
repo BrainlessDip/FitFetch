@@ -98,7 +98,6 @@ If you prefer not to run FitFetch on your main device, you can use a cloud Windo
 
 ```txt
 beautifulsoup4>=4.15.0
-cloudscraper>=1.2.71
 httpx>=0.28.1
 pyqt6>=6.11.0
 setuptools>=82.0.1
