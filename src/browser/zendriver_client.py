@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import json
+
 from ..constants import (
+    BZZHR_REFERER,
+    RE_BZZHR_URL,
     RE_FILE_ID,
+    STEAMRIP_REFERER,
     ZENDRIVER_BROWSER_ARGS,
     ZENDRIVER_CF_VERIFY_CLICK_DELAY,
     ZENDRIVER_CF_VERIFY_TIMEOUT,
     ZENDRIVER_TURNSTILE_TOKEN_TIMEOUT_MS,
 )
 from ..logger import logger
+from ..utils import extract_bzzhr_download_link
 
 
 class ZendriverClient:
@@ -60,9 +66,15 @@ class ZendriverClient:
 
     # -- navigation ----------------------------------------------------------
 
-    async def navigate(self, url: str):
+    async def navigate(self, url: str, referrer: str | None = None):
         """Navigate to *url* and return the tab object."""
-        tab = await self._browser.get(url)
+        if referrer is None:
+            tab = await self._browser.get(url)
+        else:
+            from zendriver.cdp import page as cdp_page
+
+            tab = await self._browser.get("about:blank")
+            await tab.send(cdp_page.navigate(url=url, referrer=referrer))
         await tab.wait_for_ready_state("complete")
         return tab
 
@@ -83,7 +95,8 @@ async def _solve_cloudflare(tab) -> bool:
         verify_cf,
     )
 
-    timeout = 2 if tab.url == "https://fuckingfast.co/" else 10
+    tab_url = getattr(tab, "url", "") or ""
+    timeout = 2 if tab_url == "https://fuckingfast.co/" or "bzzhr.to" in tab_url else 10
     try:
         is_present = await cf_is_interactive_challenge_present(tab, timeout=timeout)
         if not is_present:
@@ -164,8 +177,86 @@ async def clear_host_data(tab, url: str) -> None:
     logger.info("[CLEAR] host data cleared for %s", origin)
 
 
+async def resolve_bzzhr_url(
+    tab, link: str
+) -> tuple[str | None, str | None]:
+    """Resolve a BZZHR landing page to its direct download URL."""
+    page_url = link.split("#")[0]
+    current_url = str(getattr(tab, "url", "") or "").split("#")[0]
+    navigated = current_url.rstrip("/") != page_url.rstrip("/")
+    if navigated:
+        try:
+            from zendriver.cdp import page as cdp_page
+
+            await tab.send(
+                cdp_page.navigate(url=page_url, referrer=STEAMRIP_REFERER)
+            )
+            await tab.wait_for_ready_state("complete")
+        except Exception as exc:
+            logger.debug("Navigation failed for %s: %s", page_url, exc)
+            return None, f"Navigation failed: {exc}"
+
+        if not await _solve_cloudflare(tab):
+            return None, "Turnstile/Cloudflare verification failed"
+
+    try:
+        html = await tab.evaluate(
+            "document.documentElement ? document.documentElement.outerHTML : ''"
+        )
+    except Exception as exc:
+        logger.debug("HTML read failed for %s: %s", page_url, exc)
+        return None, f"Failed to read page HTML: {exc}"
+
+    download_url = extract_bzzhr_download_link(html if isinstance(html, str) else "")
+    if not download_url:
+        return None, "copyDownloadLink not found"
+
+    logger.info("[BZZHR] %s", download_url)
+    script = (
+        "(async()=>{"
+        "try{"
+        f"const r=await fetch({json.dumps(download_url)},{{"
+        f"headers:{{'HX-Request':'true','Referer':{json.dumps(BZZHR_REFERER)}}}"
+        "});"
+        "return {status:r.status,hxRedirect:r.headers.get('HX-Redirect')||r.headers.get('hx-redirect')||null};"
+        "}catch(e){"
+        "return {error:String(e&&e.message||e)};"
+        "}"
+        "})()"
+    )
+
+    try:
+        result = await tab.evaluate(script, await_promise=True)
+    except Exception as exc:
+        logger.debug("BZZHR fetch failed for %s: %s", download_url, exc)
+        return None, f"BZZHR request failed: {exc}"
+
+    if not isinstance(result, dict):
+        logger.debug("Unexpected BZZHR response: %r", result)
+        return None, f"Unexpected response body ({type(result).__name__})"
+    if "error" in result:
+        return None, f"BZZHR request failed: {result['error']}"
+
+    status = result.get("status")
+    if status is not None:
+        try:
+            status = int(status)
+        except TypeError, ValueError:
+            status = None
+    logger.info("[STATUS] %s", status)
+    if status is None or not (200 <= status < 300):
+        return None, f"BZZHR request failed with non-2xx status {status}"
+
+    direct_url = result.get("hxRedirect") or ""
+    if not direct_url:
+        return None, "HX-Redirect header missing from response"
+
+    logger.info("[HX-REDIRECT] %s", direct_url)
+    return direct_url, None
+
+
 async def resolve_direct_url(tab, link: str) -> tuple[str | None, str | None]:
-    """Resolve the direct download URL for a FuckingFast link.
+    """Resolve the direct download URL for a FuckingFast or BZZHR link.
 
     Opens *link* in the given *tab*, waits for Cloudflare/Turnstile to be
     ready, grabs the Turnstile token, POSTs to ``/f/{file_id}/go`` exactly like
@@ -174,6 +265,9 @@ async def resolve_direct_url(tab, link: str) -> tuple[str | None, str | None]:
     Returns ``(direct_url, None)`` on success or
     ``(None, error)`` on failure.
     """
+    if RE_BZZHR_URL.search(link):
+        return await resolve_bzzhr_url(tab, link)
+
     file_id_m = RE_FILE_ID.search(link)
     if not file_id_m:
         return None, f"No file ID found in {link}"

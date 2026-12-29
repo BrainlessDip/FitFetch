@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
 
 from .constants import (
+    BZZHR_BASE_URL,
+    RE_BZZHR_COPY_LINK,
+    RE_BZZHR_URL,
     RE_FF_URL,
     RE_FILE_ID,
     RE_PART_NUM,
@@ -18,11 +21,12 @@ from .constants import (
 
 @dataclass(frozen=True)
 class LinkScan:
-    """Result of scanning pasted text for FuckingFast links."""
+    """Result of scanning pasted text for FuckingFast and BZZHR links."""
 
     links: list[str]
     duplicates: int
     invalid: int
+    bzzhr_links: list[str] = field(default_factory=list)
 
 
 def extract_filename(url: str) -> str:
@@ -41,16 +45,28 @@ def display_filename(url: str) -> str:
     return UNKNOWN_FILENAME
 
 
+def extract_bzzhr_download_link(html: str | None) -> str | None:
+    """Extract the BZZHR htmx download path from a landing page."""
+    if not html:
+        return None
+    match = RE_BZZHR_COPY_LINK.search(html)
+    if not match:
+        return None
+    relative = match.group(1).replace("\\/", "/")
+    return f"{BZZHR_BASE_URL}{relative}"
+
+
 def scan_links(text: str) -> LinkScan:
-    """Scan arbitrary pasted *text* for FuckingFast links.
+    """Scan arbitrary pasted *text* for FuckingFast and BZZHR links.
 
     Handles Markdown links, bare URLs, several links per line and surrounding
     prose. Returns the valid links with duplicates removed and their original
-    order preserved, plus how many duplicates and non-FuckingFast URLs were
+    order preserved, plus how many duplicates and unsupported URLs were
     ignored so the caller can report them.
     """
     text = text or ""
     links: list[str] = []
+    bzzhr_links: list[str] = []
     seen: set[str] = set()
     duplicates = 0
 
@@ -64,15 +80,28 @@ def scan_links(text: str) -> LinkScan:
         seen.add(url)
         links.append(url)
 
+    for match in RE_BZZHR_URL.finditer(text):
+        url = match.group(0).rstrip(".,;")
+        if url in seen:
+            duplicates += 1
+            continue
+        seen.add(url)
+        bzzhr_links.append(url)
+
     invalid = len(
         {
             url
             for url in (m.group(0).rstrip(".,;") for m in RE_URL_LOOSE.finditer(text))
-            if not RE_FILE_ID.search(url)
+            if not RE_FILE_ID.search(url) and not RE_BZZHR_URL.search(url)
         }
     )
 
-    return LinkScan(links=links, duplicates=duplicates, invalid=invalid)
+    return LinkScan(
+        links=links,
+        duplicates=duplicates,
+        invalid=invalid,
+        bzzhr_links=bzzhr_links,
+    )
 
 
 def extract_hash_part(url: str) -> str:

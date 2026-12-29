@@ -1,4 +1,4 @@
-"""FitGirl Repacks search explorer widget."""
+"""Game source search explorer widget."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
+    QComboBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -16,23 +17,37 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..models.data_models import FitGirlPagination, FitGirlSearchResult
-from ..workers.search_worker import FitGirlSearchWorker
+from ..config import ConfigManager
+from ..models.data_models import SourcePagination, SourceResult
+from ..sources import ALL_SOURCE_ID, enabled_providers
+from ..workers.search_worker import AllSourcesSearchWorker, SourceSearchWorker
 from .styles import ModernStyle
 from .widgets import ModernGroupBox
 
 
-class FitGirlExplorerWidget(QWidget):
-    """Built-in FitGirl Repacks search explorer."""
+class ExplorerWidget(QWidget):
+    """Multi-source search explorer."""
 
     send_to_extractor = pyqtSignal(str)
 
-    def __init__(self, parent=None) -> None:
+    def __init__(
+        self, config: ConfigManager | None = None, parent=None
+    ) -> None:
         super().__init__(parent)
+        self._config = config or ConfigManager()
         self._search_worker = None
+        self._providers = {p.source_id: p for p in enabled_providers()}
         self._current_query = ""
         self._current_page = 1
-        self._pagination = FitGirlPagination()
+        self._pagination = SourcePagination()
+        self._all_source_order: list[str] = []
+        self._all_results: dict[str, list[SourceResult]] = {}
+        self._all_pagination: dict[str, SourcePagination] = {}
+        self._all_errors: dict[str, str] = {}
+        self._all_known_totals: dict[str, int] = {}
+        self._all_received = 0
+        self._all_expected = 0
+        self._search_workers: list = []
         self._init_ui()
 
     def _init_ui(self) -> None:
@@ -41,10 +56,29 @@ class FitGirlExplorerWidget(QWidget):
         layout.setContentsMargins(10, 10, 10, 10)
 
         # Search bar
-        search_group = ModernGroupBox("Search FitGirl Repacks")
+        search_group = ModernGroupBox("Search Game Sources")
         search_layout = QHBoxLayout(search_group)
         search_layout.setSpacing(8)
         search_layout.setContentsMargins(10, 8, 10, 10)
+
+        self.source_combo = QComboBox()
+        self.source_combo.setStyleSheet(ModernStyle.combobox_style())
+        self.source_combo.setFixedHeight(32)
+        self.source_combo.setMinimumWidth(150)
+        self.source_combo.addItem("All", ALL_SOURCE_ID)
+        for provider in enabled_providers():
+            self.source_combo.addItem(provider.name, provider.source_id)
+        saved_source = self._config.explorer_selected_source
+        if saved_source != ALL_SOURCE_ID and saved_source not in self._providers:
+            saved_source = ALL_SOURCE_ID
+        self._config.explorer_selected_source = saved_source
+        saved_index = self.source_combo.findData(saved_source)
+        if saved_index < 0:
+            saved_index = self.source_combo.findData(ALL_SOURCE_ID)
+        if saved_index >= 0:
+            self.source_combo.setCurrentIndex(saved_index)
+        self.source_combo.currentIndexChanged.connect(self._on_source_changed)
+        search_layout.addWidget(self.source_combo)
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText(
@@ -164,6 +198,56 @@ class FitGirlExplorerWidget(QWidget):
         layout.addWidget(self._pagination_bar)
 
     # ------------------------------------------------------------------
+    # Source selection
+    # ------------------------------------------------------------------
+
+    def current_provider_id(self) -> str:
+        return self.source_combo.currentData() or ALL_SOURCE_ID
+
+    def current_provider_name(self) -> str:
+        return self.source_combo.currentText() or "source"
+
+    def _is_all_search(self) -> bool:
+        return self.current_provider_id() == ALL_SOURCE_ID
+
+    def _reset_all_search_state(self, reset_totals: bool = False) -> None:
+        self._all_results = {}
+        self._all_pagination = {}
+        self._all_errors = {}
+        self._all_received = 0
+        self._all_expected = 0
+        if reset_totals:
+            self._all_known_totals = {}
+            self._all_source_order = []
+
+    def _supersede_worker(self) -> None:
+        worker = self._search_worker
+        if worker is None:
+            return
+        cancel = getattr(worker, "cancel", None)
+        if callable(cancel):
+            cancel()
+        self._search_worker = None
+
+    def _on_source_changed(self, index: int) -> None:
+        source_id = self.current_provider_id()
+        if source_id == ALL_SOURCE_ID or source_id in self._providers:
+            self._config.explorer_selected_source = source_id
+        self._supersede_worker()
+        self._current_query = ""
+        self._current_page = 1
+        self._pagination = SourcePagination()
+        self._reset_all_search_state(reset_totals=True)
+        self._clear_results()
+        self._pagination_bar.setVisible(False)
+        self.status_label.setText("")
+        if self.search_input.text().strip():
+            self._on_search()
+        else:
+            self.search_btn.setEnabled(True)
+            self.source_combo.setEnabled(True)
+
+    # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
 
@@ -175,6 +259,7 @@ class FitGirlExplorerWidget(QWidget):
             return
         self._current_query = query
         self._current_page = 1
+        self._reset_all_search_state(reset_totals=True)
         self._start_search(query, 1)
 
     def _on_prev_page(self) -> None:
@@ -190,27 +275,89 @@ class FitGirlExplorerWidget(QWidget):
     def _start_search(self, query: str, page: int) -> None:
         if self._search_worker and self._search_worker.isRunning():
             return
+        self._reset_all_search_state()
+        if self._is_all_search():
+            self._start_all_search(query, page)
+            return
 
         self.search_btn.setEnabled(False)
         self._prev_btn.setEnabled(False)
         self._next_btn.setEnabled(False)
-        self.status_label.setText(f"Searching page {page}...")
+        self.status_label.setText(
+            f"Searching {self.current_provider_name()} page {page}..."
+        )
         self._clear_results()
 
-        self._search_worker = FitGirlSearchWorker(query, page)
+        self._search_worker = SourceSearchWorker(
+            self.current_provider_id(), query, page
+        )
+        self._search_workers.append(self._search_worker)
         self._search_worker.results_ready.connect(self._on_results)
         self._search_worker.search_error.connect(self._on_error)
         self._search_worker.finished.connect(self._on_worker_finished)
         self._search_worker.start()
 
+    def _start_all_search(self, query: str, page: int) -> None:
+        self.search_btn.setEnabled(False)
+        self._prev_btn.setEnabled(False)
+        self._next_btn.setEnabled(False)
+        self._clear_results()
+        self.status_label.setText(
+            "Searching all sources..." if page == 1
+            else f"Searching all sources page {page}..."
+        )
+
+        if not self._all_source_order:
+            self._all_source_order = [
+                provider.source_id for provider in enabled_providers()
+            ]
+        if not self._all_source_order:
+            self.status_label.setText("No enabled sources available.")
+            self._pagination = SourcePagination()
+            self._on_worker_finished()
+            return
+
+        source_ids = [
+            source_id
+            for source_id in self._all_source_order
+            if page <= self._all_known_totals.get(source_id, page)
+        ]
+        if not source_ids:
+            self.status_label.setText("No results found.")
+            self._pagination = SourcePagination()
+            self._on_worker_finished()
+            return
+
+        self._all_expected = len(source_ids)
+        worker = AllSourcesSearchWorker(query, page, source_ids)
+        worker.provider_results.connect(self._on_all_results)
+        worker.provider_error.connect(self._on_all_error)
+        worker.finished.connect(self._on_worker_finished)
+        self._search_workers.append(worker)
+        self._search_worker = worker
+        worker.start()
+
     def _on_worker_finished(self) -> None:
+        sender = self.sender()
+        if sender is not None:
+            if sender in self._search_workers:
+                self._search_workers.remove(sender)
+            if sender is not self._search_worker:
+                return
         self.search_btn.setEnabled(True)
+        self.source_combo.setEnabled(True)
         self._update_pagination_ui()
         self._search_worker = None
 
+    def _sender_is_stale(self) -> bool:
+        sender = self.sender()
+        return sender is not None and sender is not self._search_worker
+
     def _on_results(
-        self, results: list[FitGirlSearchResult], pagination: FitGirlPagination
+        self, results: list[SourceResult], pagination: SourcePagination
     ) -> None:
+        if self._sender_is_stale():
+            return
         self._pagination = pagination
         if not results:
             self.status_label.setText("No results found.")
@@ -222,11 +369,100 @@ class FitGirlExplorerWidget(QWidget):
             else ""
         )
         self.status_label.setText(f"Found {len(results)} result(s){page_info}")
+        self._render_results(results)
+
+    def _render_results(self, results: list[SourceResult]) -> None:
+        self._clear_results()
         for result in results:
-            card = self._create_result_card(result)
-            self.results_layout.addWidget(card)
+            self.results_layout.addWidget(self._create_result_card(result))
+
+    def _combined_all_results(self) -> list[SourceResult]:
+        combined: list[SourceResult] = []
+        seen_urls: set[str] = set()
+        seen_titles: set[str] = set()
+        for source_id in self._all_source_order:
+            for result in self._all_results.get(source_id, []):
+                url_key = result.page_url.strip().rstrip("/").lower()
+                title_key = re.sub(
+                    r"\W+", " ", result.title.casefold(), flags=re.UNICODE
+                ).strip()
+                if (url_key and url_key in seen_urls) or (
+                    title_key and title_key in seen_titles
+                ):
+                    continue
+                if url_key:
+                    seen_urls.add(url_key)
+                if title_key:
+                    seen_titles.add(title_key)
+                combined.append(result)
+        return combined
+
+    def _on_all_results(
+        self,
+        source_id: str,
+        results: list[SourceResult],
+        pagination: SourcePagination,
+    ) -> None:
+        if self._sender_is_stale():
+            return
+        self._all_received += 1
+        self._all_results[source_id] = list(results)
+        self._all_pagination[source_id] = pagination
+        self._all_known_totals[source_id] = max(
+            self._all_known_totals.get(source_id, 1),
+            max(1, pagination.total_pages),
+        )
+        self._update_all_results_ui()
+
+    def _on_all_error(self, source_id: str, message: str) -> None:
+        if self._sender_is_stale():
+            return
+        self._all_received += 1
+        self._all_errors[source_id] = message
+        self._update_all_results_ui()
+
+    def _update_all_results_ui(self) -> None:
+        results = self._combined_all_results()
+        self._render_results(results)
+        total_pages = max(
+            (pag.total_pages for pag in self._all_pagination.values()),
+            default=1,
+        )
+        self._pagination = SourcePagination(
+            current_page=self._current_page,
+            total_pages=max(1, total_pages),
+        )
+        if self._all_received < self._all_expected:
+            self.status_label.setText(
+                f"Searching all sources... "
+                f"({self._all_received}/{self._all_expected} responded, "
+                f"{len(results)} result(s))"
+            )
+            return
+
+        if results:
+            page_info = (
+                f" (page {self._current_page}/{self._pagination.total_pages})"
+                if self._pagination.total_pages > 1
+                else ""
+            )
+            status = f"Found {len(results)} result(s){page_info}"
+        else:
+            status = "No results found."
+        if self._all_errors:
+            names = [
+                self._providers[source_id].name
+                if source_id in self._providers
+                else source_id
+                for source_id in self._all_errors
+            ]
+            status += f" \u00b7 Failed: {', '.join(names)}"
+        self.status_label.setText(status)
+        self._update_pagination_ui()
 
     def _on_error(self, message: str) -> None:
+        if self._sender_is_stale():
+            return
         self.status_label.setText(f"Error: {message}")
 
     def eventFilter(self, obj, event) -> bool:
@@ -270,14 +506,17 @@ class FitGirlExplorerWidget(QWidget):
     def _clear_results(self) -> None:
         while self.results_layout.count():
             item = self.results_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
 
     # ------------------------------------------------------------------
     # Result card
     # ------------------------------------------------------------------
 
-    def _create_result_card(self, result: FitGirlSearchResult) -> QWidget:
+    def _create_result_card(self, result: SourceResult) -> QWidget:
         card = QWidget()
         card.setObjectName("resultCard")
         card.setStyleSheet(f"""
@@ -319,6 +558,22 @@ class FitGirlExplorerWidget(QWidget):
 
         meta_row = QHBoxLayout()
         meta_row.setSpacing(8)
+
+        if result.source_name:
+            source_label = QLabel(f"Source: {result.source_name}")
+            source_label.setStyleSheet(f"""
+                QLabel {{
+                    background-color: rgba(59, 130, 246, 0.12);
+                    color: {ModernStyle.ACCENT};
+                    border: 1px solid rgba(59, 130, 246, 0.25);
+                    border-radius: 4px;
+                    padding: 2px 8px;
+                    font-size: 10px;
+                    font-weight: 600;
+                }}
+            """)
+            source_label.setFixedHeight(20)
+            meta_row.addWidget(source_label)
 
         if result.category:
             for cat in [c.strip() for c in result.category.split(",") if c.strip()]:
@@ -406,8 +661,11 @@ class FitGirlExplorerWidget(QWidget):
 
         return card
 
-    def _on_extract(self, result: FitGirlSearchResult) -> None:
-        self.send_to_extractor.emit(result.url)
+    def _on_extract(self, result: SourceResult) -> None:
+        self.send_to_extractor.emit(result.page_url)
 
-    def _on_open_website(self, result: FitGirlSearchResult) -> None:
-        QDesktopServices.openUrl(QUrl(result.url))
+    def _on_open_website(self, result: SourceResult) -> None:
+        QDesktopServices.openUrl(QUrl(result.page_url))
+
+
+FitGirlExplorerWidget = ExplorerWidget

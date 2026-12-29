@@ -111,6 +111,18 @@ class ConfigManager:
         else:
             self._settings.setValue("browser/selected", value)
 
+    # -- Explorer selection ---------------------------------------------------
+
+    @property
+    def explorer_selected_source(self) -> str:
+        """Persisted source ID selected in the Explorer (default: ``all``)."""
+        val = self._settings.value("explorer/selected_source")
+        return str(val) if val else "all"
+
+    @explorer_selected_source.setter
+    def explorer_selected_source(self, source_id: str) -> None:
+        self._settings.setValue("explorer/selected_source", str(source_id))
+
     # -- Window geometry / state ---------------------------------------------
 
     def save_window_geometry(self, geometry: QByteArray) -> None:

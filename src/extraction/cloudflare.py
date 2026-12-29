@@ -32,29 +32,33 @@ class CloudflareBypass:
         self.threads = threads
         self.local = threading.local()
 
-    def _create_client(self) -> httpx.Client:
+    def _create_client(self, headers: dict[str, str] | None = None) -> httpx.Client:
         return httpx.Client(
-            headers=HEADERS,
+            headers={**HEADERS, **(headers or {})},
             timeout=CF_TIMEOUT,
             transport=httpx.HTTPTransport(retries=3),
         )
 
-    def _get_client(self) -> httpx.Client:
+    def _get_client(self, headers: dict[str, str] | None = None) -> httpx.Client:
         if not hasattr(self.local, "client"):
-            self.local.client = self._create_client()
+            self.local.client = self._create_client(headers)
         return self.local.client
 
     def fetch(
-        self, url: str, method: str = "GET"
+        self,
+        url: str,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
     ) -> tuple[str, str | None, int | None, httpx.Headers | None]:
         """Fetch a single URL. Returns ``(url, text, status_code, headers)``."""
-        client = self._get_client()
+        merged = {**HEADERS, **(headers or {})}
+        client = self._get_client(merged)
         try:
             for attempt in range(MAX_RETRIES):
                 if method == "GET":
-                    r = client.get(url, follow_redirects=True)
+                    r = client.get(url, follow_redirects=True, headers=merged)
                 else:
-                    r = client.post(url, follow_redirects=False)
+                    r = client.post(url, follow_redirects=False, headers=merged)
                 if r.status_code not in RETRY_STATUSES or attempt >= MAX_RETRIES - 1:
                     break
                 time.sleep(BACKOFF_FACTOR * (attempt + 1))

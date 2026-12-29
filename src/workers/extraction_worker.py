@@ -8,9 +8,14 @@ import threading
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from ..constants import RE_FILE_ID
+from ..constants import (
+    RE_BZZHR_URL,
+    RE_FILE_ID,
+    STEAMRIP_REFERER,
+)
 from ..extraction.cloudflare import CloudflareBypass
 from ..logger import logger
+from ..services.bzzhr_service import resolve_bzzhr_link
 from ..utils import (
     extract_filename,
     extract_part_num,
@@ -174,6 +179,10 @@ class CloudflareWorker(QThread):
         lines stay stable no matter which worker handled it. The status
         classification below is unchanged from the former sequential loop.
         """
+        if RE_BZZHR_URL.search(link):
+            self._process_bzzhr_link(link, index, filename, part_num)
+            return
+
         file_id_m = RE_FILE_ID.search(link)
         file_id = file_id_m.group(1) if file_id_m else None
 
@@ -251,6 +260,86 @@ class CloudflareWorker(QThread):
             self.link_failed.emit(link, f"Status {status_code}")
             self.status_update.emit(self._fmt("Failed", filename, part_num, index))
 
+    def _fail_link(
+        self,
+        link: str,
+        filename: str,
+        part_num: str,
+        index: int,
+        message: str,
+    ) -> None:
+        self.link_found.emit(
+            link, self._fmt("FAILED", filename, part_num, index, message)
+        )
+        self.link_failed.emit(link, message)
+        self.status_update.emit(self._fmt("Failed", filename, part_num, index))
+
+    def _log_bzzhr(self, link: str, message: str) -> None:
+        """Write a BZZHR log line to the Links output and status bar."""
+        self.link_found.emit(link, message)
+        self.status_update.emit(message)
+
+    def _process_bzzhr_link(
+        self, link: str, index: int, filename: str, part_num: str
+    ) -> None:
+        """Resolve a BZZHR landing page to its direct download link."""
+
+        def on_status(kind: str, status_code: int | None = None) -> None:
+            if kind == "fetching":
+                self.status_update.emit("[INFO] Fetching BZZHR link...")
+            else:
+                self.status_update.emit(
+                    self._fmt(
+                        "Processing",
+                        filename,
+                        part_num,
+                        index,
+                        f"Status: {status_code}",
+                    )
+                )
+
+        result = resolve_bzzhr_link(
+            self.cf_bypass,
+            link,
+            log=lambda message: self._log_bzzhr(link, message),
+            on_status=on_status,
+        )
+
+        if result.kind == "success" and result.direct_url:
+            self.link_found.emit(link, result.direct_url)
+            self.status_update.emit(self._fmt("Extracted", filename, part_num, index))
+        elif result.kind == "rate_limited":
+            retry_seconds = result.retry_after or 60
+            self.link_found.emit(
+                link,
+                f"RATE LIMITED: {filename} - Try again in {retry_seconds} seconds - (Part: {part_num}) - [{index}/{self.total_links}]",
+            )
+            self.link_failed.emit(
+                link, f"Rate limited - retry in {retry_seconds} seconds"
+            )
+            self.status_update.emit(
+                self._fmt("Rate Limited", filename, part_num, index)
+            )
+        elif result.kind == "cloudflare":
+            self.link_found.emit(
+                link,
+                self._fmt(
+                    "CLOUDFLARE", filename, part_num, index, "Protected, use V2"
+                ),
+            )
+            self.link_failed.emit(link, "Cloudflare protected - use V2")
+            self.status_update.emit(
+                self._fmt("Cloudflare detected", filename, part_num, index)
+            )
+        else:
+            self._fail_link(
+                link,
+                filename,
+                part_num,
+                index,
+                result.error or f"Status {result.status_code}",
+            )
+
 
 class ZendriverWorker(QThread):
     """Worker thread for V2 (Browser) extraction."""
@@ -306,7 +395,15 @@ class ZendriverWorker(QThread):
             await client.start(browser_executable_path=self.browser_executable_path)
 
             self.status_update.emit(f"Processing {self.total_links} links...")
-            tab = await client.navigate("https://fuckingfast.co")
+            all_bzzhr = bool(self.links) and all(
+                RE_BZZHR_URL.search(link) for link in self.links
+            )
+            if all_bzzhr:
+                tab = await client.navigate(
+                    self.links[0], referrer=STEAMRIP_REFERER
+                )
+            else:
+                tab = await client.navigate("https://fuckingfast.co")
 
             if not await client.handle_cloudflare(tab):
                 if self._shutdown_requested:
@@ -337,7 +434,12 @@ class ZendriverWorker(QThread):
                         error_msg = err or "No HX-Redirect received"
                         self.link_failed.emit(link, error_msg)
                     else:
-                        self.link_found.emit(link, download_url + f"#{filename}")
+                        result_url = (
+                            download_url
+                            if RE_BZZHR_URL.search(link)
+                            else download_url + f"#{filename}"
+                        )
+                        self.link_found.emit(link, result_url)
                         self.status_update.emit(
                             f"Extracted: {filename} - (Part: {part_num}) - [{i}/{self.total_links}]"
                         )

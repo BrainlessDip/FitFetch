@@ -43,7 +43,8 @@ from ..constants import (
     INPUT_URL,
     PAGE_EXPLORER,
     PAGE_EXTRACTOR,
-    RE_FITGIRL_URL,
+    PAGE_SOURCES,
+    RE_BZZHR_URL,
     RE_PART_NUM,
     STARTUP_UPDATE_DELAY_MS,
     VERSION,
@@ -54,6 +55,7 @@ from ..constants import (
 )
 from ..logger import logger
 from ..services.update_service import UpdateManager
+from ..sources import provider_for_url
 from ..utils import (
     LinkScan,
     display_filename,
@@ -70,8 +72,9 @@ from .dialogs import (
     SettingsDialog,
     VersionDialog,
 )
-from .explorer_widget import FitGirlExplorerWidget
+from .explorer_widget import ExplorerWidget
 from .file_selection_dialog import FileSelectionDialog
+from .supported_sources_page import SupportedSourcesPage
 from .styles import ModernStyle
 from .toolbar import create_toolbar
 from .widgets import ClickableCheckBox
@@ -115,6 +118,7 @@ class FitFetchApp(QMainWindow):
         # V2 session state (successful direct links / failed links)
         self.successful_links: list[str] = []
         self.successful_links_set: set[str] = set()
+        self._successful_source_keys: set[str] = set()
         self.error_links: list[str] = []
         self.error_links_set: set[str] = set()
         self._output_shown: set[str] = set()
@@ -228,7 +232,7 @@ class FitFetchApp(QMainWindow):
 
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText(
-            "Enter a FitGirl Repack URL or search for a game title..."
+            "Enter a FitGirl or SteamRip URL or search for a game title..."
         )
         self.url_input.returnPressed.connect(self.start_fetch)
 
@@ -260,15 +264,19 @@ class FitFetchApp(QMainWindow):
         self.custom_paste_btn.clicked.connect(self.paste_into_custom_input)
         self.custom_paste_btn.setFixedHeight(32)
 
-        self.import_btn = QPushButton("Import Links")
-        self.import_btn.clicked.connect(self.import_links)
-        self.import_btn.setFixedHeight(32)
+        self.custom_import_links_btn = QPushButton("Import Links (0)")
+        self.custom_import_links_btn.clicked.connect(self.import_links)
+        self.custom_import_links_btn.setFixedHeight(32)
+        self.custom_import_links_btn.setEnabled(False)
+        self.custom_import_links_btn.setToolTip(
+            "Import links into the Custom tab"
+        )
 
         custom_actions = QHBoxLayout()
         custom_actions.setContentsMargins(0, 0, 0, 0)
         custom_actions.setSpacing(8)
         custom_actions.addWidget(self.custom_paste_btn)
-        custom_actions.addWidget(self.import_btn)
+        custom_actions.addWidget(self.custom_import_links_btn)
         custom_actions.addStretch()
 
         log_header = QHBoxLayout()
@@ -546,10 +554,12 @@ class FitFetchApp(QMainWindow):
         self.statusBar().showMessage("Ready")
 
         # --- Page 1: Explorer ---
-        self._explorer_widget = FitGirlExplorerWidget()
+        self._explorer_widget = ExplorerWidget(self._config)
         self._explorer_widget.send_to_extractor.connect(self._send_url_to_extractor)
         self._stack.addWidget(self._extractor_page)
         self._stack.addWidget(self._explorer_widget)
+        self._supported_sources_page = SupportedSourcesPage()
+        self._stack.addWidget(self._supported_sources_page)
         self._stack.setCurrentIndex(0)
         self._set_input_mode(INPUT_URL)
 
@@ -563,7 +573,7 @@ class FitFetchApp(QMainWindow):
         # File / Menu
         file_menu = menubar.addMenu("Menu")
 
-        explorer_action = QAction("FitGirl Explorer", self)
+        explorer_action = QAction("Game Explorer", self)
         explorer_action.triggered.connect(lambda: self._switch_page(PAGE_EXPLORER))
         file_menu.addAction(explorer_action)
 
@@ -654,6 +664,10 @@ class FitFetchApp(QMainWindow):
         how_to_use_action.triggered.connect(self.show_help)
         help_menu.addAction(how_to_use_action)
 
+        sources_action = QAction("Supported Sources", self)
+        sources_action.triggered.connect(lambda: self._switch_page(PAGE_SOURCES))
+        help_menu.addAction(sources_action)
+
         about_action = QAction("About FitFetch", self)
         about_action.triggered.connect(self.show_about)
         help_menu.addAction(about_action)
@@ -708,8 +722,16 @@ class FitFetchApp(QMainWindow):
         self.custom_log.clear()
 
     def _log_scan(self, scan: LinkScan) -> None:
-        n = len(scan.links)
-        self._custom_log(f"Detected {n} FuckingFast {'link' if n == 1 else 'links'}")
+        if scan.links or not scan.bzzhr_links:
+            n = len(scan.links)
+            self._custom_log(
+                f"Detected {n} FuckingFast {'link' if n == 1 else 'links'}"
+            )
+        if scan.bzzhr_links:
+            n = len(scan.bzzhr_links)
+            self._custom_log(
+                f"Detected {n} BZZHR {'link' if n == 1 else 'links'}"
+            )
         if scan.duplicates:
             self._custom_log(
                 f"Removed {scan.duplicates} "
@@ -722,10 +744,17 @@ class FitFetchApp(QMainWindow):
             )
 
     def _on_custom_text_changed(self) -> None:
+        self._refresh_custom_import_button()
         if self.custom_input.toPlainText().strip():
             return
         self.custom_log.clear()
         self._custom_log("Ready")
+
+    def _refresh_custom_import_button(self) -> None:
+        scan = scan_links(self.custom_input.toPlainText())
+        n = len(scan.links) + len(scan.bzzhr_links)
+        self.custom_import_links_btn.setText(f"Import Links ({n})")
+        self.custom_import_links_btn.setEnabled(n > 0)
 
     def paste_into_custom_input(self) -> None:
         text = QApplication.clipboard().text()
@@ -737,29 +766,93 @@ class FitFetchApp(QMainWindow):
         self._custom_log(f"Pasted {lines} {'line' if lines == 1 else 'lines'}")
         self._log_scan(scan_links(text))
 
-    def import_links(self) -> None:
-        """Scan the pasted text, then hand the links to the Extractor tab."""
-        scan = scan_links(self.custom_input.toPlainText())
-        if not scan.links:
-            self._custom_log("No valid FuckingFast links detected.")
-            return
+    def _import_custom_links(
+        self,
+        links: list[str],
+        reset: bool = True,
+        status_message: str | None = None,
+    ) -> None:
+        if reset:
+            self.output_text.clear()
+            self.progress_bar.setValue(0)
+            self.link_count.setText("0 extracted")
+            self._reset_v2_session()
+            self._fetch_start_time = time.time()
+            self._fetched_size = ""
+        self.populate_checkboxes(links)
+        self._switch_page(PAGE_EXTRACTOR)
+        self.statusBar().showMessage(
+            status_message
+            or f"{len(links)} link{'s' if len(links) != 1 else ''} imported from Custom",
+            4000,
+        )
 
-        self._log_scan(scan)
+    def _import_custom_ff_links(
+        self, scan: LinkScan, reset: bool = True
+    ) -> None:
         n = len(scan.links)
         self._custom_log(f"{n} {'link' if n == 1 else 'links'} sent to Extractor")
         self._custom_log("Opening Extractor...")
+        self._import_custom_links(scan.links, reset)
 
-        self.output_text.clear()
-        self.progress_bar.setValue(0)
-        self.link_count.setText("0 extracted")
-        self._reset_v2_session()
-        self._fetch_start_time = time.time()
-        self._fetched_size = ""
-        self.populate_checkboxes(scan.links)
-        self._switch_page(PAGE_EXTRACTOR)
-        self.statusBar().showMessage(
-            f"{n} link{'s' if n != 1 else ''} imported from Custom", 4000
-        )
+    def _import_custom_bzzhr_links(
+        self, scan: LinkScan, include_ff: bool = False
+    ) -> None:
+        existing = list(self.links)
+        known = set(existing)
+        available = [u for u in scan.bzzhr_links if u not in known]
+        already_imported = len(scan.bzzhr_links) - len(available)
+        extra: list[str] = []
+        if include_ff:
+            for url in scan.links:
+                if url not in known:
+                    known.add(url)
+                    extra.append(url)
+        duplicates_skipped = scan.duplicates + already_imported
+        if not available and not extra:
+            message = "No new links to import"
+            if duplicates_skipped:
+                message += (
+                    f" ({duplicates_skipped} "
+                    f"duplicate{'s' if duplicates_skipped != 1 else ''} skipped)"
+                )
+            self._custom_log(message)
+            self.statusBar().showMessage(message, 3000)
+            self._refresh_custom_import_button()
+            return
+
+        combined = existing + available + extra
+        parts: list[str] = []
+        if available:
+            n = len(available)
+            parts.append(f"Imported {n} BZZHR {'link' if n == 1 else 'links'}")
+        if extra:
+            n = len(extra)
+            parts.append(
+                f"Imported {n} FuckingFast {'link' if n == 1 else 'links'}"
+            )
+        if duplicates_skipped:
+            parts.append(
+                f"Skipped {duplicates_skipped} "
+                f"duplicate{'s' if duplicates_skipped != 1 else ''}"
+            )
+        summary = "; ".join(parts)
+        self._custom_log(summary)
+        self._import_custom_links(combined, status_message=summary)
+        self._refresh_custom_import_button()
+
+    def import_links(self) -> None:
+        """Scan the pasted text and import links into the Extractor workflow."""
+        scan = scan_links(self.custom_input.toPlainText())
+        if not scan.links and not scan.bzzhr_links:
+            self._custom_log("No valid FuckingFast or BZZHR links detected.")
+            return
+
+        self._log_scan(scan)
+        if scan.bzzhr_links:
+            self._import_custom_bzzhr_links(scan, include_ff=True)
+            return
+        self._import_custom_ff_links(scan)
 
     # ------------------------------------------------------------------
     # Clipboard / validation
@@ -771,26 +864,25 @@ class FitFetchApp(QMainWindow):
         if not text:
             self.statusBar().showMessage("Clipboard is empty", 3000)
             return
-        if self._is_valid_fitgirl_url(text):
+        provider = provider_for_url(text)
+        if provider:
             self.url_input.setText(text)
             self.statusBar().showMessage(
-                "Valid FitGirl URL pasted from clipboard", 3000
+                f"Valid {provider.name} URL pasted from clipboard", 3000
             )
             self.start_fetch()
         else:
             self.statusBar().showMessage(
-                "Invalid URL! Please enter a valid FitGirl repack URL", 5000
+                "Invalid URL! Please enter a FitGirl or SteamRip URL", 5000
             )
             QMessageBox.warning(
                 self,
                 "Invalid URL",
-                "The pasted URL is not a valid FitGirl repack URL.\n\n"
-                "Expected format: https://fitgirl-repacks.site/xxx\n\n"
-                "Example: https://fitgirl-repacks.site/grand-theft-auto-v/",
+                "The pasted URL is not a supported game page URL.\n\n"
+                "Supported formats:\n"
+                "https://fitgirl-repacks.site/xxx\n"
+                "https://steamrip.com/xxx",
             )
-
-    def _is_valid_fitgirl_url(self, url: str) -> bool:
-        return bool(url and RE_FITGIRL_URL.match(url))
 
     # ------------------------------------------------------------------
     # Dialogs
@@ -955,6 +1047,7 @@ class FitFetchApp(QMainWindow):
     def populate_checkboxes(self, links: list[str]) -> None:
         self.clear_checkboxes()
         self.links = links
+        self._refresh_custom_import_button()
 
         if not links:
             self.update_status("No links found")
@@ -970,7 +1063,8 @@ class FitFetchApp(QMainWindow):
         sorted_links = sorted(links, key=_sort_key)
 
         for link in sorted_links:
-            filename = display_filename(link)
+            is_bzzhr = bool(RE_BZZHR_URL.search(link))
+            filename = link if is_bzzhr else display_filename(link)
             part_num = extract_part_num(filename)
 
             container = QWidget()
@@ -994,8 +1088,8 @@ class FitFetchApp(QMainWindow):
             )
             self.checkbox_links[checkbox] = link
 
-            part_label = QLabel(f"#{part_num}")
-            part_label.setFixedWidth(40)
+            part_label = QLabel("BZZHR" if is_bzzhr else f"#{part_num}")
+            part_label.setFixedWidth(52 if is_bzzhr else 40)
             part_label.setStyleSheet(f"""
                 QLabel {{
                     color: {ModernStyle.ACCENT};
@@ -1008,6 +1102,7 @@ class FitFetchApp(QMainWindow):
             """)
 
             name_label = QLabel(filename)
+            name_label.setWordWrap(is_bzzhr)
             name_label.setStyleSheet(f"""
                 QLabel {{
                     color: {ModernStyle.TEXT_PRIMARY};
@@ -1081,8 +1176,21 @@ class FitFetchApp(QMainWindow):
         if not url.lower().startswith(("http://", "https://")):
             self._explorer_widget.search_input.setText(url)
             self._switch_page(PAGE_EXPLORER)
+            provider_name = self._explorer_widget.current_provider_name()
             self._explorer_widget._on_search()
-            self.statusBar().showMessage(f'Searching FitGirl for "{url}"...', 3000)
+            self.statusBar().showMessage(
+                f'Searching {provider_name} for "{url}"...', 3000
+            )
+            return
+
+        provider = provider_for_url(url)
+        if not provider:
+            QMessageBox.warning(
+                self,
+                "Unsupported URL",
+                "This URL is not from a supported source.\n\n"
+                "Supported: FitGirl Repacks, SteamRip",
+            )
             return
 
         self.fetch_btn.setEnabled(False)
@@ -1095,9 +1203,9 @@ class FitFetchApp(QMainWindow):
         self._reset_v2_session()
         self._fetch_start_time = time.time()
 
-        from ..workers.fitgirl_fetch_worker import FitGirlFetchWorker
+        from ..workers.source_fetch_worker import SourceFetchWorker
 
-        self.worker = FitGirlFetchWorker(url, parent=self)
+        self.worker = SourceFetchWorker(provider.source_id, url, parent=self)
         self.worker.status_update.connect(self.update_status)
         self.worker.fetch_complete.connect(self.on_fetch_complete)
         self.worker.error_occurred.connect(self.on_error)
@@ -1439,6 +1547,7 @@ class FitFetchApp(QMainWindow):
         self._v1_worker_progress.clear()
         self.successful_links.clear()
         self.successful_links_set.clear()
+        self._successful_source_keys.clear()
         self.error_links.clear()
         self.error_links_set.clear()
         self._output_shown.clear()
@@ -1459,6 +1568,7 @@ class FitFetchApp(QMainWindow):
 
     def _record_success(self, original_link: str, text: str) -> None:
         """Record one extracted link; a success is no longer an error."""
+        self._successful_source_keys.add(self._link_part_key(original_link))
         if text not in self.successful_links_set:
             self.successful_links.append(text)
             self.successful_links_set.add(text)
@@ -1575,6 +1685,7 @@ class FitFetchApp(QMainWindow):
         extracted_parts = {
             self._link_part_key(entry) for entry in self.successful_links
         }
+        extracted_parts.update(self._successful_source_keys)
 
         missing: list[tuple[str, str]] = []
         extracted_count = 0

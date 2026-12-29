@@ -47,6 +47,15 @@ RE_FITGIRL_URL = re.compile(
     r"^https?://(?:www\.)?fitgirl-repacks\.site/[a-zA-Z0-9\-_]+(?:/[a-zA-Z0-9\-_/]*)?/?$",
     re.IGNORECASE,
 )
+RE_STEAMRIP_URL = re.compile(
+    r"^https?://(?:www\.)?steamrip\.com/[^\s]+$",
+    re.IGNORECASE,
+)
+RE_BZZHR_URL = re.compile(
+    r"https?://(?:[a-zA-Z0-9-]+\.)*bzzhr\.to/[^\s\"'<>()\[\]]+",
+    re.IGNORECASE,
+)
+RE_BZZHR_COPY_LINK = re.compile(r"copyDownloadLink\('([^']+)'\)")
 RE_EXTRACT_LINK = re.compile(
     r'https?://(?:[a-zA-Z0-9-]+\.)*fuckingfast\.co(?:/[^\s"\'<>]*)?'
 )
@@ -66,6 +75,7 @@ RE_RATE_LIMIT = re.compile(r"part(\d+)", re.IGNORECASE)
 # ---------------------------------------------------------------------------
 PAGE_EXTRACTOR = 0
 PAGE_EXPLORER = 1
+PAGE_SOURCES = 2
 
 # Rows of the Extractor page's input stack; the Custom tab reuses that whole
 # page and only swaps this row.
@@ -77,12 +87,13 @@ INPUT_CUSTOM = 1
 # ---------------------------------------------------------------------------
 UNKNOWN_FILENAME = "Unknown file"
 CUSTOM_INPUT_PLACEHOLDER = (
-    "Paste FuckingFast links here — one per line, or a whole list copied "
+    "Paste FuckingFast or BZZHR links here — one per line, or a whole list copied "
     "from anywhere.\n\nMarkdown links, plain URLs, and several links per "
     "line are all fine:\n"
     "- [https://fuckingfast.co/abc123#Game.part1.rar]"
     "(https://fuckingfast.co/abc123#Game.part1.rar)\n"
-    "https://fuckingfast.co/def456#Game.part2.rar"
+    "https://fuckingfast.co/def456#Game.part2.rar\n"
+    "https://bzzhr.to/kgze9ln1colu"
 )
 
 # ---------------------------------------------------------------------------
@@ -145,3 +156,14 @@ ZENDRIVER_WINDOW_DEFAULT_HEIGHT = 175
 # Search
 # ---------------------------------------------------------------------------
 FITGIRL_SEARCH_URL = "https://fitgirl-repacks.site/"
+
+# ---------------------------------------------------------------------------
+# SteamRip / BZZHR
+# ---------------------------------------------------------------------------
+STEAMRIP_BASE_URL = "https://steamrip.com/"
+STEAMRIP_SEARCH_URL = "https://steamrip.com/?s={query}"
+STEAMRIP_REFERER = "https://steamrip.com"
+BZZHR_BASE_URL = "https://bzzhr.to"
+BZZHR_REFERER = "https://bzzhr.to"
+BZZHR_MAX_ATTEMPTS = 3
+BZZHR_403_RETRY_DELAY = 1.5
