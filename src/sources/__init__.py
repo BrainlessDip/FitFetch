@@ -2,6 +2,8 @@
 
 from .base import SourceError, SourceProvider
 from .fitgirl import FitGirlProvider
+from .gamebounty import GameBountyProvider
+from .gogrev import GogRevProvider
 from .registry import (
     ALL_SOURCE_ID,
     all_providers,
@@ -15,11 +17,15 @@ from .steamrip import SteamRipProvider
 
 register(FitGirlProvider())
 register(SteamRipProvider())
+register(GameBountyProvider())
+register(GogRevProvider())
 
 __all__ = [
     "SourceError",
     "SourceProvider",
     "FitGirlProvider",
+    "GameBountyProvider",
+    "GogRevProvider",
     "SteamRipProvider",
     "ALL_SOURCE_ID",
     "register",

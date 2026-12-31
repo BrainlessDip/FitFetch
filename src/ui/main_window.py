@@ -53,9 +53,15 @@ from ..constants import (
     ZENDRIVER_WINDOW_DEFAULT_WIDTH,
     ZENDRIVER_WINDOW_GAP,
 )
+from ..download_hosts import (
+    countable_link_count,
+    host_for_url,
+    is_magnet_link,
+    label_fragment,
+)
 from ..logger import logger
 from ..services.update_service import UpdateManager
-from ..sources import provider_for_url
+from ..sources import enabled_providers, provider_for_url
 from ..utils import (
     LinkScan,
     display_filename,
@@ -232,7 +238,7 @@ class FitFetchApp(QMainWindow):
 
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText(
-            "Enter a FitGirl or SteamRip URL or search for a game title..."
+            "Enter a FitGirl, SteamRip, or GameBounty URL or search for a game title..."
         )
         self.url_input.returnPressed.connect(self.start_fetch)
 
@@ -712,7 +718,7 @@ class FitFetchApp(QMainWindow):
         self.start_fetch()
 
     # ------------------------------------------------------------------
-    # Custom tab (pasted FuckingFast links)
+    # Custom tab (pasted supported download links)
     # ------------------------------------------------------------------
 
     def _custom_log(self, message: str) -> None:
@@ -722,7 +728,7 @@ class FitFetchApp(QMainWindow):
         self.custom_log.clear()
 
     def _log_scan(self, scan: LinkScan) -> None:
-        if scan.links or not scan.bzzhr_links:
+        if scan.links or not (scan.bzzhr_links or scan.host_links):
             n = len(scan.links)
             self._custom_log(
                 f"Detected {n} FuckingFast {'link' if n == 1 else 'links'}"
@@ -731,6 +737,15 @@ class FitFetchApp(QMainWindow):
             n = len(scan.bzzhr_links)
             self._custom_log(
                 f"Detected {n} BZZHR {'link' if n == 1 else 'links'}"
+            )
+        host_counts: dict[str, int] = {}
+        for link in scan.host_links:
+            host = host_for_url(link)
+            name = host.name if host else "download host"
+            host_counts[name] = host_counts.get(name, 0) + 1
+        for name, n in host_counts.items():
+            self._custom_log(
+                f"Detected {n} {name} {'link' if n == 1 else 'links'}"
             )
         if scan.duplicates:
             self._custom_log(
@@ -752,7 +767,7 @@ class FitFetchApp(QMainWindow):
 
     def _refresh_custom_import_button(self) -> None:
         scan = scan_links(self.custom_input.toPlainText())
-        n = len(scan.links) + len(scan.bzzhr_links)
+        n = len(scan.links) + len(scan.bzzhr_links) + len(scan.host_links)
         self.custom_import_links_btn.setText(f"Import Links ({n})")
         self.custom_import_links_btn.setEnabled(n > 0)
 
@@ -795,13 +810,27 @@ class FitFetchApp(QMainWindow):
         self._custom_log("Opening Extractor...")
         self._import_custom_links(scan.links, reset)
 
-    def _import_custom_bzzhr_links(
+    def _import_custom_special_links(
         self, scan: LinkScan, include_ff: bool = False
     ) -> None:
         existing = list(self.links)
         known = set(existing)
-        available = [u for u in scan.bzzhr_links if u not in known]
-        already_imported = len(scan.bzzhr_links) - len(available)
+        available: list[str] = []
+        imported_counts: dict[str, int] = {}
+        for url in [*scan.bzzhr_links, *scan.host_links]:
+            if url in known:
+                continue
+            known.add(url)
+            available.append(url)
+            if RE_BZZHR_URL.search(url):
+                name = "BZZHR"
+            else:
+                host = host_for_url(url)
+                name = host.name if host else "download host"
+            imported_counts[name] = imported_counts.get(name, 0) + 1
+        already_imported = (
+            len(scan.bzzhr_links) + len(scan.host_links) - len(available)
+        )
         extra: list[str] = []
         if include_ff:
             for url in scan.links:
@@ -823,9 +852,8 @@ class FitFetchApp(QMainWindow):
 
         combined = existing + available + extra
         parts: list[str] = []
-        if available:
-            n = len(available)
-            parts.append(f"Imported {n} BZZHR {'link' if n == 1 else 'links'}")
+        for name, n in imported_counts.items():
+            parts.append(f"Imported {n} {name} {'link' if n == 1 else 'links'}")
         if extra:
             n = len(extra)
             parts.append(
@@ -844,13 +872,16 @@ class FitFetchApp(QMainWindow):
     def import_links(self) -> None:
         """Scan the pasted text and import links into the Extractor workflow."""
         scan = scan_links(self.custom_input.toPlainText())
-        if not scan.links and not scan.bzzhr_links:
-            self._custom_log("No valid FuckingFast or BZZHR links detected.")
+        if not scan.links and not scan.bzzhr_links and not scan.host_links:
+            self._custom_log(
+                "No valid FuckingFast, BZZHR, DropDrive, FilesYard, or Pixeldrain links detected."
+            )
+            self._refresh_custom_import_button()
             return
 
         self._log_scan(scan)
-        if scan.bzzhr_links:
-            self._import_custom_bzzhr_links(scan, include_ff=True)
+        if scan.bzzhr_links or scan.host_links:
+            self._import_custom_special_links(scan, include_ff=True)
             return
         self._import_custom_ff_links(scan)
 
@@ -872,16 +903,17 @@ class FitFetchApp(QMainWindow):
             )
             self.start_fetch()
         else:
+            providers = enabled_providers()
+            names = ", ".join(provider.name for provider in providers)
+            formats = "\n".join(f"{provider.base_url}xxx" for provider in providers)
             self.statusBar().showMessage(
-                "Invalid URL! Please enter a FitGirl or SteamRip URL", 5000
+                f"Invalid URL! Please enter a supported source URL ({names})", 5000
             )
             QMessageBox.warning(
                 self,
                 "Invalid URL",
                 "The pasted URL is not a supported game page URL.\n\n"
-                "Supported formats:\n"
-                "https://fitgirl-repacks.site/xxx\n"
-                "https://steamrip.com/xxx",
+                f"Supported formats:\n{formats}",
             )
 
     # ------------------------------------------------------------------
@@ -941,6 +973,7 @@ class FitFetchApp(QMainWindow):
             self.links,
             initial_state=getattr(self, "_file_select_state", None),
             parent=self,
+            metadata_by_url=getattr(self, "_link_metadata", None),
         )
         if dialog.exec():
             selected_urls = set(dialog.get_selected_links())
@@ -1017,8 +1050,8 @@ class FitFetchApp(QMainWindow):
         self.statusBar().showMessage(message)
 
     def update_parts_count(self) -> None:
-        total = len(self.checkbox_links)
-        selected = len(self.get_selected_links())
+        total = countable_link_count(self.checkbox_links)
+        selected = countable_link_count(self.get_selected_links())
         self.parts_count.setText(f"{selected}/{total} selected")
 
     def add_output(self, text: str) -> None:
@@ -1064,7 +1097,10 @@ class FitFetchApp(QMainWindow):
 
         for link in sorted_links:
             is_bzzhr = bool(RE_BZZHR_URL.search(link))
+            host = host_for_url(link)
             filename = link if is_bzzhr else display_filename(link)
+            if host is not None and "#" not in link:
+                filename = label_fragment(link) or filename
             part_num = extract_part_num(filename)
 
             container = QWidget()
@@ -1113,9 +1149,43 @@ class FitFetchApp(QMainWindow):
             name_label.setCursor(Qt.CursorShape.PointingHandCursor)
             name_label.mousePressEvent = lambda _, cb=checkbox: cb.toggle()
 
+            link_meta = getattr(self, "_link_metadata", {}).get(
+                link.split("#", 1)[0]
+            ) or {}
+
             container_layout.addWidget(checkbox)
             container_layout.addWidget(part_label)
+            if host is not None:
+                host_label = QLabel(host.name)
+                host_label.setFixedWidth(74)
+                host_label.setStyleSheet(f"""
+                    QLabel {{
+                        color: {ModernStyle.TEXT_SECONDARY};
+                        font-size: 10px;
+                        font-weight: 600;
+                        background-color: {ModernStyle.BG_TERTIARY};
+                        border-radius: 3px;
+                        padding: 1px 4px;
+                    }}
+                """)
+                container_layout.addWidget(host_label)
             container_layout.addWidget(name_label)
+            for badge_text in (
+                link_meta.get("size_label"),
+                link_meta.get("platform"),
+                link_meta.get("section"),
+            ):
+                if badge_text:
+                    badge = QLabel(str(badge_text))
+                    badge.setStyleSheet(
+                        f"""
+                        QLabel {{
+                            color: {ModernStyle.TEXT_SECONDARY};
+                            font-size: 10px;
+                        }}
+                    """
+                    )
+                    container_layout.addWidget(badge)
             container_layout.addStretch()
 
             self.scroll_layout.addWidget(container)
@@ -1185,11 +1255,14 @@ class FitFetchApp(QMainWindow):
 
         provider = provider_for_url(url)
         if not provider:
+            supported = ", ".join(
+                provider.name for provider in enabled_providers()
+            )
             QMessageBox.warning(
                 self,
                 "Unsupported URL",
                 "This URL is not from a supported source.\n\n"
-                "Supported: FitGirl Repacks, SteamRip",
+                f"Supported: {supported}",
             )
             return
 
@@ -1215,7 +1288,8 @@ class FitFetchApp(QMainWindow):
     def _on_size_info(self, size_text: str) -> None:
         self._fetched_size = size_text
 
-    def on_fetch_complete(self, links: list[str]) -> None:
+    def on_fetch_complete(self, links: list[str], metadata_by_url: dict | None = None) -> None:
+        self._link_metadata = metadata_by_url or {}
         self.populate_checkboxes(links)
         self.fetch_btn.setEnabled(True)
 
@@ -1291,11 +1365,31 @@ class FitFetchApp(QMainWindow):
         return any(w.isRunning() for w in self._active_v2_workers)
 
     def _split_links(self, links: list[str]) -> list[list[str]]:
-        """Split *links* as evenly as possible across the V2 windows."""
+        """Split *links* as evenly as possible across the V2 windows.
+
+        DropDrive links stay in one batch so its worker pool can resolve the
+        parts concurrently up to the configured worker limit.
+        """
         window_count = self._config.window_count
         batches: list[list[str]] = [[] for _ in range(window_count)]
-        for i, link in enumerate(links):
-            batches[i % window_count].append(link)
+        dropdrive = []
+        others = []
+        for link in links:
+            host = host_for_url(link)
+            if host is not None and host.host_id in ("dropdrive", "drivebox"):
+                dropdrive.append(link)
+            else:
+                others.append(link)
+        if not dropdrive:
+            for i, link in enumerate(links):
+                batches[i % window_count].append(link)
+            return batches
+        batches[0].extend(dropdrive)
+        if window_count == 1:
+            batches[0].extend(others)
+        else:
+            for i, link in enumerate(others):
+                batches[1 + i % (window_count - 1)].append(link)
         return batches
 
     def _configured_window_size(self) -> tuple[int, int]:
@@ -1420,6 +1514,7 @@ class FitFetchApp(QMainWindow):
                 delay=self._config.v2_delay,
                 browser_executable_path=browser_path,
                 profile_index=idx,
+                workers=self._config.v1_worker_count,
                 parent=self,
             )
             worker._window_index = idx
@@ -1447,7 +1542,10 @@ class FitFetchApp(QMainWindow):
         self._update_v2_progress_label()
 
         label = "Re-extracting failed links" if is_retry else "Starting V2 extraction"
-        self.update_status(f"{label} ({len(links)} links, {len(workers)} window(s))...")
+        self.update_status(
+            f"{label} ({len(links)} links, {len(workers)} window(s), "
+            f"{self._config.v1_worker_count} worker(s))..."
+        )
 
         for worker in workers:
             idx: int = worker._window_index
@@ -1555,7 +1653,7 @@ class FitFetchApp(QMainWindow):
         self._refresh_v2_ui()
 
     def _refresh_v2_ui(self) -> None:
-        n_ok = len(self.successful_links)
+        n_ok = countable_link_count(self.successful_links)
         self.link_count.setText(f"{n_ok} links" if n_ok else "0 extracted")
         self.copy_links_btn.setText(f"Copy ({n_ok} Links)")
         self.copy_links_btn.setEnabled(n_ok > 0)
@@ -1677,7 +1775,9 @@ class FitFetchApp(QMainWindow):
         Matching is done on the part/file name from the URL fragment
         (``#...``) so URL/token changes do not affect the comparison.
         """
-        selected = self.get_selected_links()
+        selected = [
+            url for url in self.get_selected_links() if not is_magnet_link(url)
+        ]
         if not selected:
             QMessageBox.information(self, "Check", "No links selected")
             return

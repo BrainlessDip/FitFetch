@@ -44,6 +44,39 @@ class CloudflareBypass:
             self.local.client = self._create_client(headers)
         return self.local.client
 
+    def request(
+        self,
+        url: str,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        *,
+        json: dict | None = None,
+        data: dict | None = None,
+        follow_redirects: bool | None = None,
+    ) -> httpx.Response | None:
+        """Send one HTTP request with retries for transient server errors."""
+        merged = {**HEADERS, **(headers or {})}
+        client = self._get_client(merged)
+        if follow_redirects is None:
+            follow_redirects = method.upper() == "GET"
+        try:
+            for attempt in range(MAX_RETRIES):
+                r = client.request(
+                    method,
+                    url,
+                    headers=merged,
+                    json=json,
+                    data=data,
+                    follow_redirects=follow_redirects,
+                )
+                if r.status_code not in RETRY_STATUSES or attempt >= MAX_RETRIES - 1:
+                    break
+                time.sleep(BACKOFF_FACTOR * (attempt + 1))
+            return r
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            logger.debug("Request failed for %s: %s", url, exc)
+            return None
+
     def fetch(
         self,
         url: str,
@@ -51,21 +84,10 @@ class CloudflareBypass:
         headers: dict[str, str] | None = None,
     ) -> tuple[str, str | None, int | None, httpx.Headers | None]:
         """Fetch a single URL. Returns ``(url, text, status_code, headers)``."""
-        merged = {**HEADERS, **(headers or {})}
-        client = self._get_client(merged)
-        try:
-            for attempt in range(MAX_RETRIES):
-                if method == "GET":
-                    r = client.get(url, follow_redirects=True, headers=merged)
-                else:
-                    r = client.post(url, follow_redirects=False, headers=merged)
-                if r.status_code not in RETRY_STATUSES or attempt >= MAX_RETRIES - 1:
-                    break
-                time.sleep(BACKOFF_FACTOR * (attempt + 1))
-            return url, r.text, r.status_code, r.headers
-        except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            logger.debug("Fetch failed for %s: %s", url, exc)
+        r = self.request(url, method=method, headers=headers)
+        if r is None:
             return url, None, None, None
+        return url, r.text, r.status_code, r.headers
 
     def fetch_many(self, urls: list[str]) -> dict:
         """Fetch multiple URLs concurrently."""

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import Callable
 
 from ..constants import (
     BZZHR_REFERER,
@@ -12,10 +14,16 @@ from ..constants import (
     ZENDRIVER_BROWSER_ARGS,
     ZENDRIVER_CF_VERIFY_CLICK_DELAY,
     ZENDRIVER_CF_VERIFY_TIMEOUT,
+    ZENDRIVER_TURNSTILE_TOKEN_POLL_MS,
     ZENDRIVER_TURNSTILE_TOKEN_TIMEOUT_MS,
+    ZENDRIVER_TURNSTILE_WINDOW_HEIGHT,
 )
 from ..logger import logger
-from ..utils import extract_bzzhr_download_link
+from ..utils import (
+    extract_bzzhr_download_link,
+    get_worker_profile_dir,
+    remove_worker_profile_dir,
+)
 
 
 class ZendriverClient:
@@ -37,6 +45,7 @@ class ZendriverClient:
         import zendriver as zd
 
         kwargs: dict = {
+            # V2 always runs a visible browser, for every source.
             "headless": False,
             "browser_args": list(ZENDRIVER_BROWSER_ARGS),
         }
@@ -66,7 +75,9 @@ class ZendriverClient:
 
     # -- navigation ----------------------------------------------------------
 
-    async def navigate(self, url: str, referrer: str | None = None):
+    async def navigate(
+        self, url: str, referrer: str | None = None, wait_until: str = "complete"
+    ):
         """Navigate to *url* and return the tab object."""
         if referrer is None:
             tab = await self._browser.get(url)
@@ -75,7 +86,14 @@ class ZendriverClient:
 
             tab = await self._browser.get("about:blank")
             await tab.send(cdp_page.navigate(url=url, referrer=referrer))
-        await tab.wait_for_ready_state("complete")
+        try:
+            await tab.wait_for_ready_state(wait_until)
+        except Exception:
+            if wait_until == "complete":
+                raise
+            # Partial waits (e.g. "interactive" on ad-heavy pages) may time
+            # out; callers proceed and retry interactions in their loops.
+            logger.debug("navigate wait_until=%s timed out; continuing", wait_until)
         return tab
 
     # -- Cloudflare ----------------------------------------------------------
@@ -88,15 +106,22 @@ class ZendriverClient:
         return await _solve_cloudflare(tab)
 
 
-async def _solve_cloudflare(tab) -> bool:
-    """Wait for and solve a Cloudflare/Turnstile challenge, if present."""
+async def _solve_cloudflare(tab, present_timeout: int | None = None) -> bool:
+    """Wait for and solve a Cloudflare/Turnstile challenge, if present.
+
+    *present_timeout* overrides how long to wait for challenge elements to
+    appear (the Mocha mint flow passes 2s — embedded Turnstile widgets are
+    handled separately, so the default 10s wait just burns time there).
+    """
     from zendriver.core.cloudflare import (
         cf_is_interactive_challenge_present,
         verify_cf,
     )
 
     tab_url = getattr(tab, "url", "") or ""
-    timeout = 2 if tab_url == "https://fuckingfast.co/" or "bzzhr.to" in tab_url else 10
+    timeout = present_timeout or (
+        2 if tab_url == "https://fuckingfast.co/" or "bzzhr.to" in tab_url else 10
+    )
     try:
         is_present = await cf_is_interactive_challenge_present(tab, timeout=timeout)
         if not is_present:
@@ -335,3 +360,415 @@ async def resolve_direct_url(tab, link: str) -> tuple[str | None, str | None]:
 
     logger.info("[HX-REDIRECT] %s", direct_url)
     return direct_url, None
+
+
+_CLICK_DOWNLOAD_JS = """
+(() => {
+  const els = [...document.querySelectorAll('button, a')];
+  const el = els.find(e => (e.textContent || '').trim().toLowerCase().includes('download file'))
+    || els.find(e => (e.textContent || '').trim().toLowerCase() === 'download');
+  if (!el) return false;
+  el.scrollIntoView({block: 'center'});
+  el.click();
+  return true;
+})()
+"""
+
+_TURNSTILE_TOKEN_JS = """
+(() => {
+  const el = document.querySelector('input[name="cf-turnstile-response"]');
+  if (el && el.value) return el.value;
+  try { return (window.turnstile && window.turnstile.getResponse()) || ''; }
+  catch (e) { return ''; }
+})()
+"""
+
+
+async def _ensure_tall_window(tab) -> None:
+    """Grow the browser window (keeping its position) for Turnstile flows."""
+    set_size = getattr(tab, "set_window_size", None)
+    if set_size is None:
+        return
+    left, top, width = 0, 0, 500
+    try:
+        bounds = await tab.get_window()
+        if isinstance(bounds, (tuple, list)) and len(bounds) >= 3:
+            left, top = int(bounds[0] or 0), int(bounds[1] or 0)
+            width = max(int(bounds[2] or 0), width)
+        else:
+            left = int(getattr(bounds, "left", 0) or 0)
+            top = int(getattr(bounds, "top", 0) or 0)
+            width = max(int(getattr(bounds, "width", 0) or 0), width)
+    except Exception:
+        pass
+    try:
+        await set_size(
+            left=left,
+            top=top,
+            width=width,
+            height=ZENDRIVER_TURNSTILE_WINDOW_HEIGHT,
+        )
+    except Exception as exc:
+        logger.debug("Failed to resize window for Turnstile: %s", exc)
+
+
+async def _close_ad_tabs(tab) -> None:
+    """Close popup/ad tabs opened by Download clicks, keeping *tab*."""
+    browser = getattr(tab, "browser", None)
+    if browser is None:
+        return
+    try:
+        tabs = browser.tabs
+    except Exception:
+        return
+    for other in list(tabs or []):
+        try:
+            if other is tab:
+                continue
+            if getattr(other, "target_id", None) == getattr(tab, "target_id", None):
+                continue
+            if getattr(other, "type_", "page") != "page":
+                continue
+            await other.close()
+            logger.debug("[mocha] closed ad tab %s", getattr(other, "url", ""))
+        except Exception:
+            logger.debug("Failed to close ad tab", exc_info=True)
+
+
+async def mint_turnstile_token(tab, page_url: str) -> str | None:
+    """Open *page_url*, trigger its Turnstile widget, return the token.
+
+    Clicks the page's download button (which reveals the widget), solves the
+    interactive challenge, then polls the standard token field.
+    """
+    page_url = page_url.split("#", 1)[0]
+    current_url = str(getattr(tab, "url", "") or "").split("#", 1)[0]
+    if current_url.rstrip("/") != page_url.rstrip("/"):
+        try:
+            from zendriver.cdp import page as cdp_page
+
+            await tab.send(cdp_page.navigate(url=page_url))
+        except Exception as exc:
+            logger.debug("Mocha navigation failed for %s: %s", page_url, exc)
+            return None
+        try:
+            await tab.wait_for_ready_state("interactive")
+        except Exception:
+            pass
+
+    await _ensure_tall_window(tab)
+    # Click Download as soon as the page is interactive (ads open/close
+    # first), then check for an interstitial challenge once.
+    try:
+        await tab.evaluate(_CLICK_DOWNLOAD_JS)
+    except Exception:
+        pass
+    await _close_ad_tabs(tab)
+    await _solve_cloudflare(tab, present_timeout=2)
+    first_click_at = asyncio.get_running_loop().time()
+
+    timeout_s = ZENDRIVER_TURNSTILE_TOKEN_TIMEOUT_MS / 1000
+    poll_s = ZENDRIVER_TURNSTILE_TOKEN_POLL_MS / 1000
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    last_click = first_click_at
+    executed = False
+    scrolled = False
+    while loop.time() < deadline:
+        try:
+            token = await tab.evaluate(_TURNSTILE_TOKEN_JS)
+        except Exception:
+            token = None
+        if isinstance(token, str) and token:
+            await _close_ad_tabs(tab)
+            return token
+
+        now = loop.time()
+        try:
+            widget_present = bool(
+                await tab.evaluate(
+                    "!!document.querySelector('input[name=\"cf-turnstile-response\"]')"
+                )
+            )
+        except Exception:
+            widget_present = False
+
+        if not widget_present:
+            # The first clicks open ads; keep clicking Download until the
+            # Turnstile widget actually appears on this tab, closing the
+            # ad popup tabs each click opens.
+            if now - last_click >= 1.0:
+                try:
+                    await tab.evaluate(_CLICK_DOWNLOAD_JS)
+                except Exception as exc:
+                    logger.debug("Mocha download click failed on %s: %s", page_url, exc)
+                await _close_ad_tabs(tab)
+                last_click = now
+        elif not scrolled:
+            # Bring the widget into view so the user can see/solve it.
+            try:
+                await tab.evaluate(_WIDGET_RECT_JS)
+            except Exception:
+                pass
+            scrolled = True
+        elif not executed:
+            try:
+                await tab.evaluate(
+                    "(()=>{ try { window.turnstile.execute(); return true; }"
+                    " catch(e) { return false; } })()"
+                )
+            except Exception:
+                pass
+            executed = True
+            last_click = now
+        elif now - last_click >= 1.5:
+            await _click_turnstile_widget(tab)
+            last_click = now
+        await asyncio.sleep(poll_s)
+    logger.debug("Turnstile token timed out on %s", page_url)
+    return None
+
+
+_WIDGET_RECT_JS = """
+(() => {
+  const find = (root) => {
+    const el = root.querySelector('[data-sitekey], .cf-turnstile, iframe[src*="challenges.cloudflare.com"]');
+    if (el) return el;
+    for (const n of root.querySelectorAll('*')) {
+      if (n.shadowRoot) { const f = find(n.shadowRoot); if (f) return f; }
+    }
+    return null;
+  };
+  const el = find(document);
+  if (!el) return null;
+  el.scrollIntoView({block: 'center'});
+  const r = el.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
+  return {x: r.left + (r.width > 100 ? 28 : r.width / 2), y: r.top + r.height / 2};
+})()
+"""
+
+
+async def _click_turnstile_widget(tab) -> bool:
+    """Click the embedded Turnstile widget checkbox via CDP mouse events."""
+    try:
+        rect = await tab.evaluate(_WIDGET_RECT_JS)
+    except Exception:
+        return False
+    if not isinstance(rect, dict) or "x" not in rect or "y" not in rect:
+        return False
+    try:
+        from zendriver.cdp import input as cdp_input
+
+        for event_type in ("mousePressed", "mouseReleased"):
+            await tab.send(
+                cdp_input.dispatch_mouse_event(
+                    type=event_type,
+                    x=float(rect["x"]),
+                    y=float(rect["y"]),
+                    button="left",
+                    click_count=1,
+                )
+            )
+        return True
+    except Exception as exc:
+        logger.debug("Turnstile widget click failed: %s", exc)
+        return False
+
+
+_FETCH_HOOK_JS = """
+(() => {
+  if (window.__capInstalled) return true;
+  window.__capInstalled = true;
+  window.__capTicket = null;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async (...args) => {
+    const res = await origFetch(...args);
+    try {
+      const url = String((args[0] && args[0].url) || args[0] || '');
+      if (url.includes('/turnstile/verify')) {
+        res.clone().json()
+          .then(j => { if (j && j.ticket) window.__capTicket = j.ticket; })
+          .catch(() => {});
+      }
+    } catch (e) {}
+    return res;
+  };
+  return true;
+})()
+"""
+
+_CAPTURE_JS = """
+(() => {
+  const el = document.querySelector('input[name="cf-turnstile-response"]');
+  return {
+    hasInput: !!el,
+    token: el ? (el.value || '') : '',
+    ticket: window.__capTicket || null,
+  };
+})()
+"""
+
+
+async def mint_mocha_ticket(
+    tab, page_url: str
+) -> tuple[str | None, str | None]:
+    """Solve Mocha's Turnstile on *page_url*; return ``(ticket, token)``.
+
+    The page auto-verifies on solve (consuming the token), so a fetch hook
+    captures the resulting ticket. If the page does not auto-verify, the
+    raw token is returned for the caller to exchange instead.
+    """
+    page_url = page_url.split("#", 1)[0]
+    current_url = str(getattr(tab, "url", "") or "").split("#", 1)[0]
+    if current_url.rstrip("/") != page_url.rstrip("/"):
+        try:
+            from zendriver.cdp import page as cdp_page
+
+            await tab.send(cdp_page.navigate(url=page_url))
+        except Exception as exc:
+            logger.debug("Mocha navigation failed for %s: %s", page_url, exc)
+            return None, None
+        try:
+            await tab.wait_for_ready_state("interactive")
+        except Exception:
+            pass
+
+    await _ensure_tall_window(tab)
+    try:
+        await tab.evaluate(_FETCH_HOOK_JS)
+    except Exception as exc:
+        logger.debug("Mocha fetch hook failed on %s: %s", page_url, exc)
+    # Click Download as soon as the page is interactive (ads open/close
+    # first), then check for an interstitial challenge once.
+    try:
+        await tab.evaluate(_CLICK_DOWNLOAD_JS)
+    except Exception:
+        pass
+    await _close_ad_tabs(tab)
+    await _solve_cloudflare(tab, present_timeout=2)
+    first_click_at = asyncio.get_running_loop().time()
+
+    timeout_s = ZENDRIVER_TURNSTILE_TOKEN_TIMEOUT_MS / 1000
+    poll_s = ZENDRIVER_TURNSTILE_TOKEN_POLL_MS / 1000
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    last_click = first_click_at
+    executed = False
+    scrolled = False
+    token_seen_at: float | None = None
+    last_token: str | None = None
+    while loop.time() < deadline:
+        try:
+            cap = await tab.evaluate(_CAPTURE_JS)
+        except Exception:
+            cap = None
+        if not isinstance(cap, dict):
+            cap = {}
+        ticket = cap.get("ticket")
+        token = cap.get("token") or ""
+        if ticket:
+            await _close_ad_tabs(tab)
+            return ticket, token or None
+        if token:
+            last_token = token
+            now = loop.time()
+            if token_seen_at is None:
+                token_seen_at = now
+            elif now - token_seen_at > 4:
+                await _close_ad_tabs(tab)
+                return None, token
+
+        now = loop.time()
+        if not cap.get("hasInput"):
+            # First Download clicks open ads; keep clicking until the
+            # Turnstile widget appears on this tab, closing ad tabs.
+            if now - last_click >= 1.0:
+                try:
+                    await tab.evaluate(_CLICK_DOWNLOAD_JS)
+                except Exception:
+                    pass
+                await _close_ad_tabs(tab)
+                last_click = now
+        elif not scrolled:
+            # Bring the widget into view so the user can see/solve it.
+            try:
+                await tab.evaluate(_WIDGET_RECT_JS)
+            except Exception:
+                pass
+            scrolled = True
+        elif not executed:
+            try:
+                await tab.evaluate(
+                    "(()=>{ try { window.turnstile.execute(); return true; }"
+                    " catch(e) { return false; } })()"
+                )
+            except Exception:
+                pass
+            executed = True
+            last_click = now
+        elif now - last_click >= 1.5:
+            await _click_turnstile_widget(tab)
+            last_click = now
+        await asyncio.sleep(poll_s)
+    logger.debug("Mocha ticket/token timed out on %s", page_url)
+    return None, last_token
+
+
+async def mint_mocha_tickets(
+    links: list[str],
+    *,
+    browser_executable_path: str | None = None,
+    user_data_dir: str | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Mint Mocha tickets/tokens for share links in a single browser run.
+
+    Returns ``(tickets, tokens)`` keyed by share token.
+    """
+    from ..download_hosts.mocha import parse_mocha_token
+
+    tickets: dict[str, str] = {}
+    tokens: dict[str, str] = {}
+    client = ZendriverClient(user_data_dir=user_data_dir)
+    tab = None
+    try:
+        await client.start(browser_executable_path=browser_executable_path)
+        for link in links:
+            if should_stop is not None and should_stop():
+                break
+            share = parse_mocha_token(link)
+            if not share:
+                continue
+            if tab is None:
+                tab = await client.navigate(
+                    link.split("#", 1)[0], wait_until="interactive"
+                )
+            ticket, token = await mint_mocha_ticket(tab, link)
+            if ticket:
+                tickets[share] = ticket
+                logger.info("[mocha] ticket captured for share %s", share)
+            elif token:
+                tokens[share] = token
+                logger.info("[mocha] turnstile token minted for share %s", share)
+            else:
+                logger.warning("[mocha] verification failed for share %s", share)
+    finally:
+        await client.stop()
+    return tickets, tokens
+
+
+def mint_mocha_tickets_sync(
+    links: list[str], should_stop: Callable[[], bool] | None = None
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Synchronous wrapper for worker threads; owns a throwaway profile."""
+    profile_index = 1
+    user_data_dir = str(get_worker_profile_dir(profile_index))
+    try:
+        return asyncio.run(
+            mint_mocha_tickets(
+                links, user_data_dir=user_data_dir, should_stop=should_stop
+            )
+        )
+    finally:
+        remove_worker_profile_dir(profile_index)

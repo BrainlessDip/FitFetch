@@ -383,7 +383,7 @@ class AboutDialog(QMessageBox):
 
             <p>
               A modern desktop application for extracting direct download links
-              from FitGirl Repack pages quickly and efficiently.
+              from FitGirl, SteamRip, and GameBounty pages quickly and efficiently.
             </p>
 
             <h3>Features</h3>
@@ -437,7 +437,7 @@ class HelpDialog(QMessageBox):
 
             <h3>Step 1: Fetch Links</h3>
             <ol>
-              <li>Paste a FitGirl repack URL into the input field (or click <b>Paste</b> to paste from clipboard)</li>
+              <li>Paste a supported game page URL (FitGirl, SteamRip, or GameBounty) into the input field, or use the <b>Custom</b> tab for direct links from FuckingFast, BZZHR, DropDrive, FilesYard, or Pixeldrain</li>
               <li>Click <b>Fetch</b> or press <b>Enter</b></li>
               <li>The app will scrape all download links from the page</li>
               <li>Links appear as checkboxes in the <b>Parts</b> section</li>

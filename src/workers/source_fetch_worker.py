@@ -12,7 +12,7 @@ class SourceFetchWorker(QThread):
     """Fetch download links from any registered source page."""
 
     status_update = pyqtSignal(str)
-    fetch_complete = pyqtSignal(list)
+    fetch_complete = pyqtSignal(list, dict)
     error_occurred = pyqtSignal(str)
     size_info = pyqtSignal(str)
 
@@ -28,7 +28,20 @@ class SourceFetchWorker(QThread):
             result = provider.fetch(self.url)
             if result.file_size:
                 self.size_info.emit(result.file_size)
-            self.fetch_complete.emit(result.download_links)
+            metadata_by_url: dict = {}
+            for payload in result.additional_metadata.get("payloads", []):
+                decoded = payload.get("decoded_url")
+                if not decoded:
+                    continue
+                metadata_by_url[decoded.split("#", 1)[0]] = {
+                    "filename": payload.get("filename"),
+                    "size_label": payload.get("size_label"),
+                    "size_bytes": payload.get("size_bytes"),
+                    "section": payload.get("section"),
+                    "platform": payload.get("platform"),
+                    "host": payload.get("host"),
+                }
+            self.fetch_complete.emit(result.download_links, metadata_by_url)
         except Exception as exc:
             logger.exception("SourceFetchWorker error")
             self.error_occurred.emit(f"Fetch error: {exc}")

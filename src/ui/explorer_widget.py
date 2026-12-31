@@ -616,6 +616,31 @@ class ExplorerWidget(QWidget):
 
         meta_row.addStretch()
         title_col.addLayout(meta_row)
+
+        metadata = result.additional_metadata or {}
+        details: list[str] = []
+        if result.version:
+            details.append(f"Version: {result.version}")
+        if result.file_size:
+            details.append(f"Size: {result.file_size}")
+        developer = metadata.get("developer")
+        if developer:
+            details.append(f"Developer: {developer}")
+        mirror_count = metadata.get("mirror_count")
+        if mirror_count is not None and mirror_count != "":
+            details.append(f"Mirrors: {mirror_count}")
+        if details:
+            details_label = QLabel(" · ".join(details))
+            details_label.setWordWrap(True)
+            details_label.setStyleSheet(f"""
+                QLabel {{
+                    background: transparent;
+                    color: {ModernStyle.TEXT_SECONDARY};
+                    font-size: 11px;
+                }}
+            """)
+            title_col.addWidget(details_label)
+
         top_row.addLayout(title_col, 1)
         card_layout.addLayout(top_row)
 

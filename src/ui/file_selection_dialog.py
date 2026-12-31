@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Callable
+from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, QEvent, QSize
 from PyQt6.QtGui import QColor, QCursor
@@ -28,6 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ..download_hosts import host_for_url, is_magnet_link
 from .styles import ModernStyle
 
 _FILE_ITEM_ROLE = Qt.ItemDataRole.UserRole
@@ -87,6 +89,24 @@ PRESETS: dict[str, Callable[[FileItem], bool] | None] = {
 }
 
 
+def _provider_for_url(url: str) -> str:
+    """Provider label used to group a link for bulk select/deselect.
+
+    Registered download hosts keep their pretty name (Pixeldrain, ...).
+    Every other link is grouped by its last two hostname labels, so mirror
+    subdomains (``mirror1.bzzhr.to``) collapse into one provider and any
+    future host works with no code change.
+    """
+    if is_magnet_link(url):
+        return "Magnet"
+    host = host_for_url(url)
+    if host is not None:
+        return host.name
+    hostname = (urlsplit(url).hostname or "").lower().rstrip(".")
+    parts = hostname.split(".")
+    return ".".join(parts[-2:]) if len(parts) >= 2 else hostname or "Other"
+
+
 @dataclass
 class FileItem:
     """One downloadable file with full metadata."""
@@ -98,13 +118,18 @@ class FileItem:
     category: str
     language: str
     is_optional: bool
+    size_bytes: int | None = None
     is_selected: bool = True
     group_name: str = ""
     icon_char: str = ""
     badge_color: str = ""
     description: str = ""
+    provider: str = ""
+    platform: str = ""
 
     def __post_init__(self) -> None:
+        if not self.provider:
+            self.provider = _provider_for_url(self.url)
         if not self.group_name:
             self.group_name = self.category
         if not self.icon_char:
@@ -183,6 +208,61 @@ def _detect_category(filename: str) -> tuple[str, bool]:
     if _REDIST_RE.search(low):
         return "Redistributable", False
     return "Main", False
+
+
+def _category_for_section(section: str) -> tuple[str, bool] | None:
+    """Map a source download section to (dialog category, is_optional)."""
+    upper = section.upper()
+    if "GAME" in upper:
+        return "Main", False
+    if "PATCH" in upper:
+        return "Update", False
+    if "DLC" in upper:
+        return "DLC", True
+    if "GOODIE" in upper or "EXTRA" in upper:
+        return "Bonus", True
+    return None
+
+
+_PROVIDER_LABELS = {
+    "dropdrive": "DropDrive",
+    "mocha": "Mocha",
+    "pixeldrain": "Pixeldrain",
+    "filekeeper": "FileKeeper",
+    "vikingfile": "VikingFile",
+    "gofile": "Gofile",
+    "1fichier": "1Fichier",
+    "magnet": "Magnet",
+}
+
+
+def _format_size(nbytes: int) -> str:
+    for unit, factor in (("TB", 1024**4), ("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)):
+        if nbytes >= factor:
+            return f"{nbytes / factor:.2f} {unit}"
+    return f"{nbytes} B"
+
+
+def _item_detail(item: "FileItem", *, include_section: bool) -> str:
+    """Filename plus present metadata (section/platform/size) for tree rows."""
+    parts = [item.filename]
+    if include_section and item.group_name and item.group_name != item.category:
+        parts.append(item.group_name)
+    if item.platform:
+        parts.append(item.platform)
+    if item.size_str:
+        parts.append(item.size_str)
+    return "  \u00b7  ".join(parts)
+
+
+def _item_tooltip(item: "FileItem") -> str:
+    parts = [
+        item.platform,
+        item.group_name if item.group_name != item.category else "",
+        item.size_str,
+        item.provider,
+    ]
+    return " \u00b7 ".join(part for part in parts if part)
 
 
 def _detect_language(filename: str) -> str:
@@ -267,6 +347,7 @@ class FileSelectionDialog(QDialog):
         * Keyboard: Ctrl+A, Escape, Enter, Space, arrows, Home/End
         * Right-click context menu
         * Quick selection presets
+        * Provider-level Select All / Deselect All
         * Live search and multi-filter
         * Real-time selection summary
         * Smart file-type detection
@@ -277,6 +358,7 @@ class FileSelectionDialog(QDialog):
         links: list[str],
         initial_state: dict[str, bool] | None = None,
         parent=None,
+        metadata_by_url: dict | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Select Files \u2014 FitFetch")
@@ -285,7 +367,7 @@ class FileSelectionDialog(QDialog):
         self.setModal(True)
 
         # data
-        self._items: list[FileItem] = self._parse_links(links)
+        self._items: list[FileItem] = self._parse_links(links, metadata_by_url)
 
         # restore previous selection or use defaults
         if initial_state:
@@ -298,6 +380,9 @@ class FileSelectionDialog(QDialog):
 
         # tree item -> FileItem index mapping via data role
         self._file_tree_items: list[QTreeWidgetItem] = []
+
+        # provider -> toggle button (filled in by _build_left_panel)
+        self._provider_btns: dict[str, QPushButton] = {}
 
         # selection state
         self._last_clicked_item: QTreeWidgetItem | None = None
@@ -329,7 +414,9 @@ class FileSelectionDialog(QDialog):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _parse_links(links: list[str]) -> list[FileItem]:
+    def _parse_links(
+        links: list[str], metadata_by_url: dict | None = None
+    ) -> list[FileItem]:
         items: list[FileItem] = []
         for url in links:
             filename = url.split("/")[-1].split("#")[-1]
@@ -337,18 +424,37 @@ class FileSelectionDialog(QDialog):
             part_num = m.group(1) if m else ""
             cat, opt = _detect_category(filename)
             lang = _detect_language(filename)
-            items.append(
-                FileItem(
-                    url=url,
-                    filename=filename,
-                    part_num=part_num,
-                    size_str="",
-                    category=cat,
-                    language=lang,
-                    is_optional=opt,
-                    is_selected=not opt,
-                )
+            item = FileItem(
+                url=url,
+                filename=filename,
+                part_num=part_num,
+                size_str="",
+                category=cat,
+                language=lang,
+                is_optional=opt,
+                is_selected=not opt,
             )
+            meta = (metadata_by_url or {}).get(url.split("#", 1)[0])
+            if meta:
+                if meta.get("size_label"):
+                    item.size_str = str(meta["size_label"])
+                if meta.get("size_bytes") is not None:
+                    item.size_bytes = int(meta["size_bytes"])
+                if meta.get("filename"):
+                    item.filename = str(meta["filename"])
+                section = meta.get("section")
+                if section:
+                    mapped = _category_for_section(str(section))
+                    if mapped:
+                        item.category, item.is_optional = mapped
+                    item.group_name = str(section)
+                host_label = _PROVIDER_LABELS.get(str(meta.get("host") or "").lower())
+                if host_label:
+                    item.provider = host_label
+                if meta.get("platform"):
+                    item.platform = str(meta["platform"])
+                item.is_selected = not item.is_optional
+            items.append(item)
         return items
 
     # ------------------------------------------------------------------
@@ -474,29 +580,58 @@ class FileSelectionDialog(QDialog):
         )
         lay.addWidget(lbl4)
 
+        preset_style = f"""
+            QPushButton {{
+                text-align: left;
+                padding-left: 10px;
+                font-size: 11px;
+                background-color: {ModernStyle.BG_TERTIARY};
+                border: 1px solid {ModernStyle.BORDER};
+                border-radius: {ModernStyle.RADIUS}px;
+                color: {ModernStyle.TEXT_PRIMARY};
+            }}
+            QPushButton:hover {{
+                background-color: {ModernStyle.BG_HOVER};
+                border-color: {ModernStyle.BORDER_ACTIVE};
+            }}
+            QPushButton:pressed {{
+                background-color: {ModernStyle.BG_ACTIVE};
+            }}
+        """
+
         for name, _fn in PRESETS.items():
             btn = QPushButton(name)
             btn.setFixedHeight(30)
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    text-align: left;
-                    padding-left: 10px;
-                    font-size: 11px;
-                    background-color: {ModernStyle.BG_TERTIARY};
-                    border: 1px solid {ModernStyle.BORDER};
-                    border-radius: {ModernStyle.RADIUS}px;
-                    color: {ModernStyle.TEXT_PRIMARY};
-                }}
-                QPushButton:hover {{
-                    background-color: {ModernStyle.BG_HOVER};
-                    border-color: {ModernStyle.BORDER_ACTIVE};
-                }}
-                QPushButton:pressed {{
-                    background-color: {ModernStyle.BG_ACTIVE};
-                }}
-            """)
+            btn.setStyleSheet(preset_style)
             btn.clicked.connect(lambda _, n=name: self._apply_preset(n))
             lay.addWidget(btn)
+
+        # providers, derived from the links themselves (see _provider_for_url)
+        # ponytail: left panel has no scroll area; the 5 current providers fit
+        # at minimum height, revisit (scroll area) if a 6th provider appears
+        providers: list[str] = []
+        for it in self._items:
+            if it.provider not in providers:
+                providers.append(it.provider)
+        if providers:
+            lay.addWidget(self._sep())
+
+            lbl5 = QLabel("Providers")
+            lbl5.setStyleSheet(
+                f"color: {ModernStyle.TEXT_MUTED}; font-size: 10px;"
+                f"font-weight: 600; margin-top: 4px;"
+            )
+            lay.addWidget(lbl5)
+
+            for provider in providers:
+                btn = QPushButton(provider)
+                btn.setFixedHeight(30)
+                btn.setStyleSheet(preset_style)
+                btn.clicked.connect(
+                    lambda _, p=provider: self._toggle_provider(p)
+                )
+                lay.addWidget(btn)
+                self._provider_btns[provider] = btn
 
         lay.addStretch()
         return panel
@@ -721,8 +856,8 @@ class FileSelectionDialog(QDialog):
             self._populate_flat(visible)
 
         self._tree.blockSignals(False)
-        total = len(self._items)
-        shown = len(visible)
+        total = sum(1 for it in self._items if not is_magnet_link(it.url))
+        shown = sum(1 for it in visible if not is_magnet_link(it.url))
         self._count_lbl.setText(
             f"{shown} files" if shown == total else f"{shown}/{total} files"
         )
@@ -744,7 +879,8 @@ class FileSelectionDialog(QDialog):
             twi = QTreeWidgetItem()
             part_text = f"#{item.part_num}" if item.part_num else ""
             twi.setData(0, Qt.ItemDataRole.DisplayRole, part_text)
-            twi.setData(1, Qt.ItemDataRole.DisplayRole, item.filename)
+            twi.setData(1, Qt.ItemDataRole.DisplayRole, _item_detail(item, include_section=True))
+            twi.setData(1, Qt.ItemDataRole.ToolTipRole, _item_tooltip(item))
             twi.setData(0, _FILE_ITEM_ROLE, real_idx)
             twi.setForeground(0, part_col)
             twi.setForeground(1, text_col)
@@ -770,7 +906,10 @@ class FileSelectionDialog(QDialog):
                 continue
             groups.setdefault(it.group_name, []).append((idx, it))
 
-        for gname in CATEGORY_ORDER:
+        ordered = [g for g in CATEGORY_ORDER if groups.get(g)] + [
+            g for g in groups if g not in CATEGORY_ORDER
+        ]
+        for gname in ordered:
             gitems = groups.get(gname, [])
             if not gitems:
                 continue
@@ -802,7 +941,8 @@ class FileSelectionDialog(QDialog):
                 twi = QTreeWidgetItem(hdr)
                 part_text = f"#{item.part_num}" if item.part_num else ""
                 twi.setData(0, Qt.ItemDataRole.DisplayRole, part_text)
-                twi.setData(1, Qt.ItemDataRole.DisplayRole, item.filename)
+                twi.setData(1, Qt.ItemDataRole.DisplayRole, _item_detail(item, include_section=False))
+                twi.setData(1, Qt.ItemDataRole.ToolTipRole, _item_tooltip(item))
                 twi.setData(0, _FILE_ITEM_ROLE, real_idx)
                 twi.setForeground(0, part_col)
                 twi.setForeground(1, text_col)
@@ -1102,6 +1242,53 @@ class FileSelectionDialog(QDialog):
         self._tree.blockSignals(False)
         self._update_summary()
 
+    def _toggle_provider(self, provider: str) -> None:
+        """Select all of a provider's links, or deselect them if all selected.
+
+        Only that provider's items change; unlike the bottom-bar bulk
+        actions this applies to every matching item in ``self._items``, not
+        just the rows the current filter happens to show.
+        """
+        items = [it for it in self._items if it.provider == provider]
+        if not items:
+            return
+        target = not all(it.is_selected for it in items)
+        for it in items:
+            it.is_selected = target
+        self._tree.blockSignals(True)
+        parents: list[QTreeWidgetItem] = []
+        for twi in self._all_file_items():
+            fi = self._get_file_item(twi)
+            if fi is not None and fi.provider == provider:
+                self._set_item_checked(twi, target)
+                parent = twi.parent()
+                if parent is not None and parent not in parents:
+                    parents.append(parent)
+        self._tree.blockSignals(False)
+        for parent in parents:
+            self._update_group_header(parent)
+        self._update_summary()
+
+    def _refresh_provider_buttons(self) -> None:
+        totals: dict[str, int] = {}
+        selected: dict[str, int] = {}
+        for it in self._items:
+            totals[it.provider] = totals.get(it.provider, 0) + 1
+            if it.is_selected:
+                selected[it.provider] = selected.get(it.provider, 0) + 1
+        for provider, btn in self._provider_btns.items():
+            total = totals.get(provider, 0)
+            n_selected = selected.get(provider, 0)
+            action = (
+                "Deselect All"
+                if total > 0 and n_selected == total
+                else "Select All"
+            )
+            btn.setText(f"{provider} ({total}) \u2014 {action}")
+            btn.setToolTip(
+                f"{action} {provider} links ({n_selected}/{total} selected)"
+            )
+
     # ------------------------------------------------------------------
     # Filters
     # ------------------------------------------------------------------
@@ -1117,12 +1304,14 @@ class FileSelectionDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _update_summary(self) -> None:
-        total = len(self._items)
-        sel = [it for it in self._items if it.is_selected]
+        self._refresh_provider_buttons()
+        counted = [it for it in self._items if not is_magnet_link(it.url)]
+        total = len(counted)
+        sel = [it for it in counted if it.is_selected]
         n = len(sel)
         req_sel = sum(1 for it in sel if not it.is_optional)
         opt_sel = sum(1 for it in sel if it.is_optional)
-        req_total = sum(1 for it in self._items if not it.is_optional)
+        req_total = sum(1 for it in counted if not it.is_optional)
 
         self._sel_count_lbl.setText(f"{n} / {total} files selected")
         self._fetch_btn.setEnabled(n > 0)
@@ -1130,7 +1319,13 @@ class FileSelectionDialog(QDialog):
         self._req_count_lbl.setText(f"Required: {req_sel} selected")
         self._opt_count_lbl.setText(f"Optional: {opt_sel} selected")
 
-        self._total_size_lbl.setText("Estimated size: \u2014")
+        sizes = [it.size_bytes for it in sel if it.size_bytes]
+        if sizes:
+            self._total_size_lbl.setText(
+                f"Estimated size: \u2248 {_format_size(sum(sizes))}"
+            )
+        else:
+            self._total_size_lbl.setText("Estimated size: \u2014")
 
         # warning
         show_warn = req_total > 0 and req_sel == 0

@@ -12,3 +12,6 @@ wheels/
 # Agent state
 .omo/
 docs
+
+# Secret files (hehe boi)
+scripts

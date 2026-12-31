@@ -35,7 +35,9 @@ def create_toolbar(window: FitFetchApp) -> QToolBar:
 
     custom_btn = QAction("Custom", window)
     custom_btn.triggered.connect(window.show_custom)
-    custom_btn.setToolTip("Paste FuckingFast links copied from anywhere.")
+    custom_btn.setToolTip(
+        "Paste FuckingFast, BZZHR, DropDrive, FilesYard, or Pixeldrain links."
+    )
     toolbar.addAction(custom_btn)
 
     toolbar.addSeparator()

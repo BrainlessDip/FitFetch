@@ -87,13 +87,16 @@ INPUT_CUSTOM = 1
 # ---------------------------------------------------------------------------
 UNKNOWN_FILENAME = "Unknown file"
 CUSTOM_INPUT_PLACEHOLDER = (
-    "Paste FuckingFast or BZZHR links here — one per line, or a whole list copied "
-    "from anywhere.\n\nMarkdown links, plain URLs, and several links per "
-    "line are all fine:\n"
+    "Paste FuckingFast, BZZHR, DropDrive, FilesYard, or Pixeldrain links here — "
+    "one per line, or a whole list copied from anywhere.\n\nMarkdown links, "
+    "plain URLs, and several links per line are all fine:\n"
     "- [https://fuckingfast.co/abc123#Game.part1.rar]"
     "(https://fuckingfast.co/abc123#Game.part1.rar)\n"
     "https://fuckingfast.co/def456#Game.part2.rar\n"
-    "https://bzzhr.to/kgze9ln1colu"
+    "https://bzzhr.to/kgze9ln1colu\n"
+    "https://dropdrive.rip/d/abc123#Game.part3.rar\n"
+    "https://filesyard.com/f/abc123\n"
+    "https://pixeldrain.com/u/abc123"
 )
 
 # ---------------------------------------------------------------------------
@@ -136,7 +139,11 @@ ZENDRIVER_CF_VERIFY_CLICK_DELAY = 1
 # Max time (ms) to wait on the page for the Turnstile token to appear, and
 # how often (ms) to re-check the token input while waiting.
 ZENDRIVER_TURNSTILE_TOKEN_TIMEOUT_MS = 30000
-ZENDRIVER_TURNSTILE_TOKEN_POLL_MS = 500
+ZENDRIVER_TURNSTILE_TOKEN_POLL_MS = 250
+# Window height used while solving a Turnstile widget (Mocha flow only);
+# wider/taller than the usual compact extraction strip so the widget and
+# the download button are visible without scrolling the page manually.
+ZENDRIVER_TURNSTILE_WINDOW_HEIGHT = 720
 ZENDRIVER_BROWSER_ARGS = [
     "--window-size=500,175",
     "--no-first-run",
@@ -167,3 +174,71 @@ BZZHR_BASE_URL = "https://bzzhr.to"
 BZZHR_REFERER = "https://bzzhr.to"
 BZZHR_MAX_ATTEMPTS = 3
 BZZHR_403_RETRY_DELAY = 1.5
+
+# ---------------------------------------------------------------------------
+# GameBounty
+# ---------------------------------------------------------------------------
+GAMEBOUNTY_BASE_URL = "https://gamebounty.st/"
+GAMEBOUNTY_REFERER = "https://gamebounty.st/"
+GAMEBOUNTY_SEARCH_URL = (
+    "https://gamebounty.st/api/v1/search?q={query}&page={page}&size=100&sort=relevance"
+)
+RE_GAMEBOUNTY_URL = re.compile(
+    r"^https?://(?:www\.)?gamebounty\.st/[^\s]+$",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# gog-rev
+# ---------------------------------------------------------------------------
+GOGREV_BASE_URL = "https://gog-rev.com/"
+GOGREV_REFERER = "https://gog-rev.com/"
+GOGREV_SEARCH_URL = "https://gog-rev.com/search/?q={query}"
+RE_GOGREV_URL = re.compile(
+    r"^https?://(?:www\.)?gog-rev\.com/[^\s]+$",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# Download hosts
+# ---------------------------------------------------------------------------
+DROPDRIVE_BASE_URL = "https://dropdrive.rip"
+DROPDRIVE_REFERER = "https://dropdrive.rip/"
+DROPDRIVE_CHALLENGE_URL = "https://dropdrive.rip/api/captcha/challenge"
+DROPDRIVE_VERIFY_URL = "https://dropdrive.rip/api/files/download-verification"
+RE_DROPDRIVE_URL = re.compile(
+    r"https?://(?:www\.)?dropdrive\.rip/[df]/[A-Za-z0-9_-]+(?:[#?][^\s\"'<>()\[\]]*)?",
+    re.IGNORECASE,
+)
+
+FILESYARD_BASE_URL = "https://filesyard.com/"
+FILESYARD_DOWNLOADING_URL = "https://filesyard.com/downloading"
+FILESYARD_REFERER = "https://filesyard.com/"
+FILESYARD_WAIT_SECONDS = 6
+RE_FILESYARD_URL = re.compile(
+    r"https?://(?:www\.)?filesyard\.com/[^\s\"'<>()\[\]]+",
+    re.IGNORECASE,
+)
+
+PIXELDRAIN_BASE_URL = "https://pixeldrain.com/"
+RE_PIXELDRAIN_URL = re.compile(
+    r"https?://(?:www\.)?pixeldrain\.com/(?:u|api/file)/[A-Za-z0-9_-]+"
+    r"(?:[?#][^\s\"'<>()\[\]]*)?",
+    re.IGNORECASE,
+)
+
+MOCHA_BASE_URL = "https://mocha.my/"
+MOCHA_API_BASE_URL = "https://api.mocha.my"
+RE_MOCHA_URL = re.compile(
+    r"https?://(?:www\.)?mocha\.my/share/[A-Za-z0-9_-]+"
+    r"(?:[?#][^\s\"'<>()\[\]]*)?",
+    re.IGNORECASE,
+)
+
+FILEKEEPER_BASE_URL = "https://filekeeper.net/"
+FILEKEEPER_REFERER = "https://filekeeper.net/"
+RE_FILEKEEPER_URL = re.compile(
+    r"https?://(?:www\.)?filekeeper\.net/[A-Za-z0-9_-]+"
+    r"(?:/[^\s\"'<>()\[\]]*)?",
+    re.IGNORECASE,
+)
